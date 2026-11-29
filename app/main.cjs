@@ -1,0 +1,197 @@
+/*
+ * Desktop window adapted from Zettlr's create-main-window.ts by Hendrik Erz
+ * and the Zettlr contributors (GPL-3.0-only, see README.md and LICENSE).
+ * This app replaces Zettlr's document services and renderer with a LaTeX workspace.
+ */
+'use strict';
+
+const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } = require('electron');
+const { readFile } = require('node:fs/promises');
+const path = require('node:path');
+const { compileLatex } = require('./latex.cjs');
+const { Workspace } = require('./workspace.cjs');
+
+const HOME_URL = 'latexdesk://app/index.html';
+const viewer = path.dirname(require.resolve('pdfjs-dist/package.json'));
+const assets = new Map([
+  ['/index.html', [path.join(__dirname, 'index.html'), 'text/html; charset=utf-8']],
+  ['/editor.css', [path.join(__dirname, 'editor.css'), 'text/css; charset=utf-8']],
+  ['/editor.mjs', [path.join(__dirname, 'editor.mjs'), 'text/javascript; charset=utf-8']],
+  ['/pdf.mjs', [path.join(viewer, 'build', 'pdf.mjs'), 'text/javascript; charset=utf-8']],
+  ['/pdf.worker.mjs', [path.join(viewer, 'build', 'pdf.worker.min.mjs'), 'text/javascript; charset=utf-8']],
+]);
+const CSP = "default-src 'none'; script-src 'self'; style-src 'self'; worker-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+
+protocol.registerSchemesAsPrivileged([{
+  scheme: 'latexdesk', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true },
+}]);
+app.setName('LaTeX Desk');
+let mainWindow;
+let activeBuild;
+let selectedWorkspace;
+let dirty = false;
+let permitExit = false;
+
+const sendCommand = command => mainWindow?.webContents.send('document:command', command);
+
+// Zettlr's sandboxed BrowserWindow and ready-to-show lifecycle, reduced to one window.
+function createMainWindow() {
+  const window = new BrowserWindow({
+    width: 1200, height: 760, minWidth: 760, minHeight: 440, acceptFirstMouse: true, show: false,
+    backgroundColor: '#f5f5f7', title: 'LaTeX Desk',
+    webPreferences: {
+      sandbox: true, contextIsolation: true, nodeIntegration: false,
+      preload: path.join(__dirname, 'preload.cjs'),
+    },
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  window.webContents.on('will-navigate', event => event.preventDefault());
+  window.once('ready-to-show', () => window.show());
+  window.on('close', event => {
+    if (!dirty || permitExit) return;
+    event.preventDefault();
+    sendCommand('close');
+  });
+  window.once('closed', () => {
+    activeBuild?.abort();
+    selectedWorkspace = undefined;
+    mainWindow = undefined;
+    dirty = permitExit = false;
+  });
+  window.loadURL(HOME_URL).catch(error => dialog.showErrorBox('Could not open LaTeX Desk', error.message));
+  mainWindow = window;
+}
+
+function installMenu() {
+  Menu.setApplicationMenu(Menu.buildFromTemplate([
+    { role: 'appMenu' },
+    { label: 'File', submenu: [
+      { label: 'Open Folder…', accelerator: 'CommandOrControl+O', click: () => sendCommand('open-folder') },
+      { label: 'New File…', accelerator: 'CommandOrControl+N', click: () => sendCommand('new-file') },
+      { label: 'New Folder…', click: () => sendCommand('new-folder') },
+      { type: 'separator' },
+      { label: 'Save', accelerator: 'CommandOrControl+S', click: () => sendCommand('save') },
+      { label: 'Save As…', accelerator: 'CommandOrControl+Shift+S', click: () => sendCommand('save-as') },
+      { label: 'Rename File…', click: () => sendCommand('rename') },
+      { label: 'Reveal in Finder', click: () => sendCommand('reveal') },
+      { type: 'separator' },
+      { label: 'Compile PDF', accelerator: 'CommandOrControl+Enter', click: () => sendCommand('compile') },
+      { type: 'separator' },
+      { role: 'close' },
+    ] },
+    { role: 'editMenu' },
+    { role: 'windowMenu' },
+  ]));
+}
+
+function fromEditor(event, window) {
+  return event.sender === window?.webContents && event.senderFrame === event.sender.mainFrame && event.senderFrame?.url === HOME_URL;
+}
+
+ipcMain.on('document:dirty', (event, value) => {
+  if (fromEditor(event, mainWindow) && typeof value === 'boolean') dirty = value;
+});
+
+function handle(channel, action) {
+  ipcMain.handle(channel, async (event, ...args) => {
+    const window = mainWindow;
+    if (!fromEditor(event, window)) {
+      return { error: 'Only the editor window can use this command.' };
+    }
+    try { return await action(window, ...args); }
+    catch (error) {
+      if (error.code === 'EEXIST') return { error: 'That name is already in use. Choose a different name.' };
+      return { error: error.code ? 'The file or folder is no longer available, or the operation is not permitted.' : error.message };
+    }
+  });
+}
+
+function workspaceOrThrow() {
+  if (!selectedWorkspace) throw new Error('Open a workspace folder first.');
+  return selectedWorkspace;
+}
+
+handle('workspace:choose', async window => {
+  const choice = await dialog.showOpenDialog(window, { title: 'Open Workspace Folder', properties: ['openDirectory'] });
+  if (choice.canceled || !choice.filePaths.length || window !== mainWindow) return {};
+  const opened = await Workspace.open(choice.filePaths[0]);
+  if (window !== mainWindow) return {};
+  selectedWorkspace = opened.workspace;
+  return { name: opened.name, entries: opened.entries };
+});
+handle('workspace:list', async (_window, relative) => ({ entries: await workspaceOrThrow().list(relative) }));
+handle('workspace:read', async (_window, relative) => workspaceOrThrow().read(relative));
+handle('workspace:new-file', async (_window, parent, name, source) => workspaceOrThrow().createFile(parent, name, source));
+handle('workspace:new-folder', async (_window, parent, name) => workspaceOrThrow().createFolder(parent, name));
+handle('workspace:save', async (_window, relative, source, revision) => workspaceOrThrow().save(relative, source, revision));
+handle('workspace:rename', async (_window, relative, name) => workspaceOrThrow().renameFile(relative, name));
+handle('workspace:reveal', async (_window, relative) => {
+  shell.showItemInFolder(await workspaceOrThrow().reveal(relative));
+  return {};
+});
+handle('workspace:save-as', async (window, source, relative, revision) => {
+  const choice = await dialog.showSaveDialog(window, {
+    title: 'Save LaTeX File As', defaultPath: selectedWorkspace ? path.join(selectedWorkspace.root, path.basename(typeof relative === 'string' && relative ? relative : 'main.tex')) : 'main.tex',
+    filters: [{ name: 'LaTeX', extensions: ['tex'] }],
+  });
+  if (choice.canceled || !choice.filePath || window !== mainWindow) return {};
+  const opened = selectedWorkspace ? undefined : await Workspace.open(path.dirname(choice.filePath));
+  const workspace = selectedWorkspace ?? opened.workspace;
+  const { parent, name } = await workspace.locationForSave(choice.filePath);
+  const target = await workspace.target(parent, name, true);
+  if (relative && target.path === relative) return { path: relative, name: target.name, ...await workspace.save(relative, source, revision) };
+  const entry = await workspace.createFile(parent, name, source);
+  if (opened && window === mainWindow) selectedWorkspace = workspace;
+  return { ...entry, workspaceName: opened?.name };
+});
+handle('document:leave-choice', async window => {
+  const choice = await dialog.showMessageBox(window, {
+    type: 'warning', message: 'Save changes to this document?', detail: 'Unsaved changes will be lost if you discard them.',
+    buttons: ['Save', 'Discard', 'Cancel'], defaultId: 0, cancelId: 2, noLink: true,
+  });
+  return { action: ['save', 'discard', 'cancel'][choice.response] ?? 'cancel' };
+});
+handle('document:allow-exit', (window, command) => {
+  if (command !== 'close' && command !== 'quit') throw new Error('Invalid window command.');
+  permitExit = true;
+  setImmediate(() => { if (command === 'quit') app.quit(); else if (window === mainWindow) window.close(); });
+  return {};
+});
+
+handle('latex:compile', async (_window, source) => {
+  if (activeBuild) return { error: 'A PDF build is already running.' };
+  const controller = new AbortController();
+  activeBuild = controller;
+  try {
+    return { pdf: new Uint8Array(await compileLatex(source, { signal: controller.signal })) };
+  } catch (error) {
+    return { error: error.message };
+  } finally {
+    activeBuild = undefined;
+  }
+});
+
+app.whenReady().then(() => {
+  protocol.handle('latexdesk', async request => {
+    const url = new URL(request.url);
+    const asset = request.method === 'GET' && url.host === 'app' && assets.get(url.pathname);
+    if (!asset) return new Response('Not found', { status: 404 });
+    return new Response(await readFile(asset[0]), { headers: { 'Content-Type': asset[1], 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff' } });
+  });
+  installMenu();
+  createMainWindow();
+  app.on('activate', () => { if (!mainWindow) createMainWindow(); });
+}).catch(error => {
+  dialog.showErrorBox('Could not start LaTeX Desk', error.message);
+  app.quit();
+});
+
+app.on('before-quit', event => {
+  if (dirty && mainWindow && !permitExit) {
+    event.preventDefault();
+    sendCommand('quit');
+    return;
+  }
+  activeBuild?.abort();
+});
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
