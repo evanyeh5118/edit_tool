@@ -307,14 +307,21 @@ function setWorkspace(name) {
   get('workspace-name').textContent = name;
 }
 
-function openFolder() {
-  void transact(async () => {
-    const result = await checked(window.latexDesk.openFolder());
-    if (!result.entries) return;
+function showWorkspace(result) {
+  if (result.entries) {
     setWorkspace(result.name);
-    replaceDocument();
+    const file = result.file;
+    if (file) {
+      for (let parent = parentOf(file.path); parent; parent = parentOf(parent)) expanded.add(parent);
+    }
+    replaceDocument(file, file?.source, file?.revision);
     populateTree(get('file-tree'), result.entries);
-  }, true);
+  }
+  if (result.notice) status(result.notice);
+}
+
+function openFolder() {
+  void transact(async () => showWorkspace(await checked(window.latexDesk.openFolder())), true);
 }
 
 async function refreshTree() {
@@ -411,6 +418,7 @@ get('workspace-name').addEventListener('click', () => selectFolder(''));
 window.latexDesk.onCommand(command => commands[command]?.());
 updateControls();
 status();
+void transact(async () => showWorkspace(await checked(window.latexDesk.restoreWorkspace())));
 
 async function paintPage(pdf, number, accept = () => true, onRender = () => {}) {
   const pdfPage = await pdf.getPage(number);

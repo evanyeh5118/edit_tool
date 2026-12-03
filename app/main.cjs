@@ -6,7 +6,8 @@
 'use strict';
 
 const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } = require('electron');
-const { readFile } = require('node:fs/promises');
+const { randomUUID } = require('node:crypto');
+const { mkdir, readFile, rename, unlink, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 const { compileLatex } = require('./latex.cjs');
 const { Workspace } = require('./workspace.cjs');
@@ -31,6 +32,22 @@ let activeBuild;
 let selectedWorkspace;
 let dirty = false;
 let permitExit = false;
+let pendingMemory = Promise.resolve();
+const memoryPath = () => path.join(app.getPath('userData'), 'workspace.json');
+
+function rememberWorkspace(workspace, file = null) {
+  const data = JSON.stringify({ folder: workspace.root, file });
+  pendingMemory = pendingMemory.then(async () => {
+    const target = memoryPath();
+    const temp = `${target}.${randomUUID()}.tmp`;
+    await mkdir(path.dirname(target), { recursive: true });
+    try {
+      await writeFile(temp, data, { mode: 0o600, flag: 'wx' });
+      await rename(temp, target);
+    } finally { await unlink(temp).catch(() => {}); }
+  }).catch(error => console.warn('Could not remember the workspace:', error.message));
+  return pendingMemory;
+}
 
 const sendCommand = command => mainWindow?.webContents.send('document:command', command);
 
@@ -111,20 +128,59 @@ function workspaceOrThrow() {
   return selectedWorkspace;
 }
 
+handle('workspace:restore', async window => {
+  if (selectedWorkspace) return {};
+  await pendingMemory;
+  let saved;
+  try { saved = JSON.parse(await readFile(memoryPath(), 'utf8')); }
+  catch (error) { return error.code === 'ENOENT' ? {} : { notice: 'Could not read the last workspace settings.' }; }
+  if (typeof saved?.folder !== 'string' || !path.isAbsolute(saved.folder)) return { notice: 'Could not read the last workspace settings.' };
+  let opened;
+  try {
+    opened = await Workspace.open(saved.folder);
+    if (opened.workspace.root !== saved.folder) throw new Error('Workspace path changed.');
+  } catch { return { notice: 'The last workspace folder is unavailable. Use Open Folder to choose a workspace.' }; }
+  if (window !== mainWindow || selectedWorkspace) return {};
+  selectedWorkspace = opened.workspace;
+  const result = { name: opened.name, entries: opened.entries };
+  if (typeof saved.file === 'string') {
+    try {
+      const document = await opened.workspace.read(saved.file);
+      result.file = { path: saved.file, name: path.posix.basename(saved.file), ...document };
+    } catch { result.notice = 'The last file is unavailable. Choose a LaTeX file in the workspace.'; }
+  }
+  return result;
+});
 handle('workspace:choose', async window => {
   const choice = await dialog.showOpenDialog(window, { title: 'Open Workspace Folder', properties: ['openDirectory'] });
   if (choice.canceled || !choice.filePaths.length || window !== mainWindow) return {};
   const opened = await Workspace.open(choice.filePaths[0]);
   if (window !== mainWindow) return {};
   selectedWorkspace = opened.workspace;
+  await rememberWorkspace(opened.workspace);
   return { name: opened.name, entries: opened.entries };
 });
 handle('workspace:list', async (_window, relative) => ({ entries: await workspaceOrThrow().list(relative) }));
-handle('workspace:read', async (_window, relative) => workspaceOrThrow().read(relative));
-handle('workspace:new-file', async (_window, parent, name, source) => workspaceOrThrow().createFile(parent, name, source));
+handle('workspace:read', async (_window, relative) => {
+  const workspace = workspaceOrThrow();
+  const document = await workspace.read(relative);
+  await rememberWorkspace(workspace, relative);
+  return document;
+});
+handle('workspace:new-file', async (_window, parent, name, source) => {
+  const workspace = workspaceOrThrow();
+  const entry = await workspace.createFile(parent, name, source);
+  await rememberWorkspace(workspace, entry.path);
+  return entry;
+});
 handle('workspace:new-folder', async (_window, parent, name) => workspaceOrThrow().createFolder(parent, name));
 handle('workspace:save', async (_window, relative, source, revision) => workspaceOrThrow().save(relative, source, revision));
-handle('workspace:rename', async (_window, relative, name) => workspaceOrThrow().renameFile(relative, name));
+handle('workspace:rename', async (_window, relative, name) => {
+  const workspace = workspaceOrThrow();
+  const entry = await workspace.renameFile(relative, name);
+  await rememberWorkspace(workspace, entry.path);
+  return entry;
+});
 handle('workspace:reveal', async (_window, relative) => {
   shell.showItemInFolder(await workspaceOrThrow().reveal(relative));
   return {};
@@ -142,6 +198,7 @@ handle('workspace:save-as', async (window, source, relative, revision) => {
   if (relative && target.path === relative) return { path: relative, name: target.name, ...await workspace.save(relative, source, revision) };
   const entry = await workspace.createFile(parent, name, source);
   if (opened && window === mainWindow) selectedWorkspace = workspace;
+  await rememberWorkspace(workspace, entry.path);
   return { ...entry, workspaceName: opened?.name };
 });
 handle('document:leave-choice', async window => {

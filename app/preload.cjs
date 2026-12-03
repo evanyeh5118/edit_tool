@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('latexDesk', {
   compile: source => ipcRenderer.invoke('latex:compile', source),
   openFolder: () => ipcRenderer.invoke('workspace:choose'),
+  restoreWorkspace: () => ipcRenderer.invoke('workspace:restore'),
   listFolder: relative => ipcRenderer.invoke('workspace:list', relative),
   readSource: relative => ipcRenderer.invoke('workspace:read', relative),
   newFile: (parent, name, source) => ipcRenderer.invoke('workspace:new-file', parent, name, source),

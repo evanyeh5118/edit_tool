@@ -4,6 +4,8 @@ A standalone macOS app with a **Files** sidebar on the left, a **LaTeX** editor 
 
 Choose **File → Open Folder…** (⌘O) or use the button in the sidebar. Expand a subfolder and click a `.tex` file to load it. Hidden entries and symbolic links are not shown. Click a folder name to set where **New File…** and **New Folder…** create entries; click the workspace name to select its root.
 
+On launch, LaTeX Desk reopens the last workspace and active `.tex` file from disk. If the file is missing, it opens the workspace without a selection; if the folder is unavailable, it starts with the scratch document. Unsaved buffers and PDFs are not restored. The workspace location is stored in `workspace.json` in LaTeX Desk’s macOS application-data directory.
+
 Use **Save** (⌘S) to write edits and **File → Save As…** (⇧⌘S) to save under a new name. Saving the scratch document opens a native save dialog and adopts the chosen parent folder as the workspace. When a workspace is open, new files and Save As stay inside it. **Rename File…** and **Reveal in Finder** act on the active file. The app has one active document and prompts **Save / Discard / Cancel** before switching away from unsaved edits, closing the window, or quitting. If another editor has changed the file on disk, Save refuses to overwrite that change; use Save As to preserve your buffer as a separate copy.
 
 ## Launch

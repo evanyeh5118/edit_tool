@@ -24,14 +24,80 @@ async function hasMacTeX() {
   } catch { return false; }
 }
 
-function launch() {
+async function launch(t, profile) {
   const executablePath = process.env.LATEX_DESK_TEST_APP;
-  return _electron.launch(executablePath ? { executablePath } : { args: [path.resolve(__dirname, '..')] });
+  const managed = !profile;
+  profile ??= await mkdtemp(path.join(tmpdir(), 'latex-desk-profile-'));
+  const flag = `--user-data-dir=${profile}`;
+  const electron = await _electron.launch(executablePath ? { executablePath, args: [flag] } : { args: [path.resolve(__dirname, '..'), flag] });
+  if (managed) electron.once('close', () => void rm(profile, { recursive: true, force: true }).catch(() => {}));
+  return electron;
 }
+
+test('remembers a nested file across launches and handles missing workspace entries', { timeout: 65_000 }, async t => {
+  const base = await mkdtemp(path.join(tmpdir(), 'latex-desk-memory-'));
+  const root = path.join(base, 'Research');
+  const profile = path.join(base, 'Profile');
+  const nested = path.join(root, 'Sections', 'Introduction');
+  const file = path.join(nested, 'motivation.tex');
+  await mkdir(nested, { recursive: true });
+  await mkdir(profile);
+  await writeFile(file, '% Saved source');
+  let electron;
+  t.after(async () => { if (electron) await electron.close(); await rm(base, { recursive: true, force: true }); });
+  const start = async () => {
+    electron = await launch(t, profile);
+    return electron.firstWindow();
+  };
+  const stop = async () => { await electron.close(); electron = undefined; };
+
+  let page = await start();
+  await electron.evaluate(({ dialog }, folder) => {
+    let opened = false;
+    dialog.showOpenDialog = async () => {
+      if (opened) return { canceled: true, filePaths: [] };
+      opened = true;
+      return { canceled: false, filePaths: [folder] };
+    };
+  }, root);
+  await page.getByRole('button', { name: 'Open Folder…' }).click();
+  await page.locator('summary', { hasText: 'Sections' }).click();
+  await page.locator('summary', { hasText: 'Introduction' }).click();
+  await page.getByRole('button', { name: 'motivation.tex' }).click();
+  await page.getByRole('textbox', { name: 'motivation.tex' }).waitFor();
+  await page.getByRole('button', { name: 'Open Folder…' }).click();
+  await page.waitForFunction(() => !document.getElementById('open-folder').disabled);
+  assert.equal(await page.getByRole('textbox', { name: 'motivation.tex' }).inputValue(), '% Saved source');
+  await stop();
+
+  await writeFile(file, '% Changed while the app was closed');
+  page = await start();
+  const restored = page.getByRole('textbox', { name: 'motivation.tex' });
+  await restored.waitFor();
+  assert.equal(await restored.inputValue(), '% Changed while the app was closed');
+  await page.getByRole('button', { name: 'motivation.tex' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'motivation.tex' }).getAttribute('aria-current'), 'true');
+  assert.equal(await page.locator('#preview-build').innerText(), 'Not compiled');
+  await stop();
+
+  await rm(file);
+  page = await start();
+  await page.getByText('The last file is unavailable.', { exact: false }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Research' }).isVisible(), true);
+  assert.equal(await page.locator('#source').isDisabled(), true);
+  await stop();
+
+  await rm(root, { recursive: true });
+  page = await start();
+  await page.getByText('The last workspace folder is unavailable.', { exact: false }).waitFor();
+  assert.match(await page.getByRole('textbox', { name: 'main.tex' }).inputValue(), /documentclass/);
+  assert.equal(await page.getByRole('button', { name: 'Open Folder…' }).isEnabled(), true);
+  await stop();
+});
 
 test('three-pane desktop workspace resizes, renders LaTeX beside the editor, and retains the last successful preview', { timeout: 40_000 }, async t => {
   if (!(await hasMacTeX())) return t.skip('Requires macOS with MacTeX and sandbox-exec');
-  const electron = await launch();
+  const electron = await launch(t);
   t.after(() => electron.close());
   const page = await electron.firstWindow();
   const errors = [];
@@ -96,7 +162,7 @@ test('opens a selected folder, browses a subfolder, and switches source without 
   await writeFile(paper, TWO_PAGES);
   await writeFile(path.join(root, 'notes.txt'), 'not a LaTeX file');
   await writeFile(path.join(root, 'Chapters', 'intro.tex'), '% Introduction\n');
-  const electron = await launch();
+  const electron = await launch(t);
   t.after(async () => { await electron.close(); await rm(root, { recursive: true, force: true }); });
   await electron.evaluate(({ dialog }, folder) => {
     dialog.showOpenDialog = async (_window, options) => {
@@ -154,7 +220,7 @@ test('a late PDF result never appears for a different file with the same name', 
   await mkdir(path.join(root, 'Other'));
   await writeFile(path.join(root, 'paper.tex'), TWO_PAGES);
   await writeFile(path.join(root, 'Other', 'paper.tex'), '% Different document');
-  const electron = await launch();
+  const electron = await launch(t);
   t.after(() => electron.close());
   await electron.evaluate(({ dialog, ipcMain }, data) => {
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [data.root] });
@@ -189,7 +255,7 @@ function fileMenu(electron, label) {
 test('creates, saves, renames, and protects edits on close in the desktop app', { timeout: 40_000 }, async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'latex-desk-file-actions-'));
   t.after(() => rm(root, { recursive: true, force: true }));
-  const electron = await launch();
+  const electron = await launch(t);
   t.after(() => electron.close());
   await electron.evaluate(({ dialog, shell }, cwd) => {
     dialog.showSaveDialog = async () => ({ canceled: false, filePath: `${cwd}/scratch.tex` });
