@@ -226,7 +226,10 @@ function notice(message) {
   return p;
 }
 
-function populateTree(container, entries) {
+function populateTree(container, entries, reveal) {
+  const revealIfMatched = (node, path) => {
+    if (reveal === path) requestAnimationFrame(() => { if (node.isConnected) node.scrollIntoView({ block: 'nearest' }); });
+  };
   container.replaceChildren();
   if (!entries.length) container.append(notice('No visible .tex files, .pdf files, or folders.'));
   for (const entry of entries) {
@@ -241,6 +244,7 @@ function populateTree(container, entries) {
       children.className = 'tree-children';
       folder.append(summary, children);
       container.append(folder);
+      revealIfMatched(summary, entry.path);
       let loading = false;
       let loaded = false;
       folder.addEventListener('toggle', async () => {
@@ -253,7 +257,7 @@ function populateTree(container, entries) {
         try {
           const result = await checked(api.listFolder(entry.path));
           if (!folder.isConnected) return;
-          populateTree(children, result.entries);
+          populateTree(children, result.entries, reveal);
           loaded = true;
         } catch (error) { children.replaceChildren(notice(error.message)); }
         finally { loading = false; }
@@ -269,6 +273,7 @@ function populateTree(container, entries) {
       button.addEventListener('click', () => void transact(() => openEntry(entry)));
       attachItemMenu(button, entry);
       container.append(button);
+      revealIfMatched(button, entry.path);
     }
   }
 }
@@ -293,13 +298,16 @@ async function showWorkspace(result) {
   if (result.notice) status(result.notice);
 }
 
-async function refreshTree(epoch = folderEpoch) {
-  if (!folderName || epoch !== folderEpoch) return;
+async function refreshTree(epoch = folderEpoch, reveal) {
+  if (!folderName || epoch !== folderEpoch) return false;
   try {
     const { entries } = await checked(api.listFolder(''));
-    if (epoch === folderEpoch) populateTree(get('file-tree'), entries);
+    if (epoch !== folderEpoch) return false;
+    populateTree(get('file-tree'), entries, reveal);
+    return true;
   } catch (error) {
     if (epoch === folderEpoch) status(`Could not refresh the Files list: ${error.message}`);
+    return false;
   }
 }
 
@@ -332,9 +340,12 @@ async function saveTab(tab, copy = false) {
   return true;
 }
 
-function askName(title, initial = '') {
+get('name-cancel').addEventListener('click', () => get('name-dialog').close('cancel'));
+
+function askName(title, initial = '', actionLabel = 'Rename') {
   const dialog = get('name-dialog');
   get('name-title').textContent = title;
+  get('name-confirm').textContent = actionLabel;
   const input = get('entry-name');
   input.value = initial;
   dialog.returnValue = '';
@@ -348,7 +359,7 @@ function askName(title, initial = '') {
 function newEntry(folder, parent = activeFolder) {
   if (!folderName) { status('Open a workspace folder first.'); return; }
   void transact(async () => {
-    const name = await askName(folder ? 'New Folder' : 'New LaTeX File');
+    const name = await askName(folder ? 'New Folder' : 'New LaTeX File', '', folder ? 'Create Folder' : 'Create File');
     if (!name) return;
     const entry = await checked(folder ? api.newFolder(parent, name) : api.newFile(parent, name, STARTER));
     for (let current = parent; current; current = parentOf(current)) expanded.add(current);
@@ -358,8 +369,7 @@ function newEntry(folder, parent = activeFolder) {
       tabs.push(tab);
       await activate(tab);
     }
-    await refreshTree();
-    status(`Created ${entry.path}`);
+    if (await refreshTree(folderEpoch, entry.path)) status(`Created ${entry.path}`);
   });
 }
 

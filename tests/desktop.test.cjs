@@ -101,7 +101,7 @@ test('native sidebar menus target root, folders, and inactive files correctly', 
   }
   async function nameEntry(name) {
     await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill(name);
-    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: /^(Create File|Create Folder|Rename)$/ }).click();
   }
   const rootMenu = ['New File…', 'New Folder…', 'Reveal in Finder'];
   const folderMenu = ['New File…', 'New Folder…', 'Rename…', 'Reveal in Finder'];
@@ -110,8 +110,16 @@ test('native sidebar menus target root, folders, and inactive files correctly', 
   await nameEntry('Archive');
   await folder('Archive').waitFor();
   await pick(rootButton, 'New File…', rootMenu);
-  await nameEntry('root-note');
-  await page.getByText('Created root-note.tex', { exact: true }).waitFor();
+  const nameInput = page.getByRole('dialog').getByRole('textbox', { name: 'Name' });
+  await nameInput.fill('root-note');
+  await nameInput.press('Enter');
+  await page.getByText('Created root-note.tex', { exact: true }).waitFor({ timeout: 4000 });
+  assert.equal(await file('root-note.tex').getAttribute('aria-current'), 'true');
+  await pick(rootButton, 'New File…', rootMenu);
+  await nameInput.fill('cancelled-note');
+  await page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
+  await waitReady(page);
+  await assert.rejects(access(path.join(root, 'cancelled-note.tex')), { code: 'ENOENT' });
   await pick(folder('Drafts'), 'New Folder…', folderMenu);
   await nameEntry('Sub');
   await folder('Sub').waitFor();
@@ -341,7 +349,7 @@ test('creates, saves, renames, and protects dirty tabs on close and quit', { tim
 
   async function nameEntry(name) {
     await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill(name);
-    await page.getByRole('button', { name: 'Continue' }).click();
+    await page.getByRole('dialog').getByRole('button', { name: /^(Create File|Create Folder|Rename)$/ }).click();
   }
   await fileMenu(electron, 'New Folder…');
   await nameEntry('Chapters');
