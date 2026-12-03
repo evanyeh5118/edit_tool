@@ -69,6 +69,13 @@ async function waitReady(page) {
   await page.waitForFunction(() => !document.getElementById('open-folder').disabled);
 }
 
+async function controlScroll(page, target, deltaY) {
+  await target.hover();
+  await page.keyboard.down('Control');
+  try { await page.mouse.wheel(0, deltaY); }
+  finally { await page.keyboard.up('Control'); }
+}
+
 test('native sidebar menus target root, folders, and inactive files correctly', { timeout: 45_000 }, async t => {
   const root = await fixture(t, 'item-menu');
   await mkdir(path.join(root, 'Drafts'));
@@ -233,6 +240,9 @@ test('opens two source buffers, compiles beside the source, navigates the PDF ta
   await page.getByRole('button', { name: 'intro.tex' }).click();
   const intro = page.getByRole('textbox', { name: 'intro.tex' });
   await intro.fill(TWO_PAGES);
+  await controlScroll(page, intro, -120);
+  await page.locator('#source-zoom').filter({ hasText: '110%' }).waitFor();
+  assert.ok(await intro.evaluate(element => parseFloat(getComputedStyle(element).fontSize)) > 14);
   await fileMenu(electron, 'Compile PDF');
   await page.getByText('Compiled Chapters/intro.pdf', { exact: true }).waitFor();
   assert.equal(await intro.evaluate(element => element === document.activeElement), true);
@@ -247,12 +257,27 @@ test('opens two source buffers, compiles beside the source, navigates the PDF ta
   await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
   assert.equal(await page.locator('#page-count').innerText(), '1 / 2');
   assert.equal(await intro.isVisible(), false);
+  const canvas = page.locator('#pdf-page canvas');
+  const initialWidth = (await canvas.boundingBox()).width;
+  const pdfZoom = page.locator('#pdf-zoom');
+  await controlScroll(page, canvas, -120);
+  await pdfZoom.filter({ hasText: '110%' }).waitFor();
+  assert.ok((await canvas.boundingBox()).width > initialWidth);
+  await controlScroll(page, canvas, 120);
+  await pdfZoom.filter({ hasText: '100%' }).waitFor();
+  await controlScroll(page, canvas, -120);
+  await pdfZoom.filter({ hasText: '110%' }).waitFor();
   await page.getByRole('button', { name: 'Next page' }).click();
   await page.getByRole('img', { name: 'PDF page 2' }).waitFor();
   await tab(page, 'paper.tex (modified)').click();
   assert.equal(await paper.inputValue(), '% Unsaved paper edit');
+  assert.equal(await page.getByRole('button', { name: 'Reset LaTeX zoom' }).innerText(), '100%');
   await tab(page, 'intro.tex (modified)').click();
   assert.equal(await intro.inputValue(), TWO_PAGES);
+  assert.equal(await page.getByRole('button', { name: 'Reset LaTeX zoom' }).innerText(), '110%');
+  await page.getByRole('button', { name: 'Reset LaTeX zoom' }).click();
+  assert.equal(await page.getByRole('button', { name: 'Reset LaTeX zoom' }).innerText(), '100%');
+  await intro.focus();
   await intro.fill(ONE_PAGE);
   await fileMenu(electron, 'Compile PDF');
   await page.getByText('Compiled Chapters/intro.pdf', { exact: true }).waitFor();
@@ -262,6 +287,9 @@ test('opens two source buffers, compiles beside the source, navigates the PDF ta
   await tab(page, 'intro.pdf').click();
   await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
   assert.equal(await page.locator('#page-count').innerText(), '1 / 1');
+  assert.equal(await page.getByRole('button', { name: 'Reset PDF zoom' }).innerText(), '110%');
+  await page.getByRole('button', { name: 'Reset PDF zoom' }).click();
+  assert.equal(await page.getByRole('button', { name: 'Reset PDF zoom' }).innerText(), '100%');
 
   await tab(page, 'intro.tex').click();
   await intro.fill(INVALID);

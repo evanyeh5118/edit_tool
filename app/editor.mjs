@@ -148,6 +148,7 @@ function showActive() {
     get('pdf-panel').setAttribute('aria-labelledby', `tab-${active.id}`);
     void loadPdf(active);
   }
+  if (active) applyZoom(active);
   controls();
 }
 
@@ -444,8 +445,39 @@ let pdfTask;
 let pdfDocument;
 let pageRender;
 let pageGeneration = 0;
+let zoomTimer;
+
+function applyZoom(tab, redraw = false) {
+  const percent = tab.zoom ?? 100;
+  if (tab.kind === 'tex') {
+    source.style.setProperty('--source-zoom', percent / 100);
+    get('source-zoom').textContent = `${percent}%`;
+  } else {
+    get('pdf-page').style.setProperty('--pdf-zoom', percent / 100);
+    get('pdf-zoom').textContent = `${percent}%`;
+    if (redraw && pdfDocument) {
+      clearTimeout(zoomTimer);
+      zoomTimer = setTimeout(() => {
+        if (active === tab && pdfDocument) void drawPdfPage(tab, false);
+      }, 120);
+    }
+  }
+}
+
+function changeZoom(percent) {
+  if (!active) return;
+  active.zoom = Math.max(50, Math.min(250, percent));
+  applyZoom(active, true);
+}
+
+function controlScroll(event) {
+  if (!event.ctrlKey || !event.deltaY || !active) return;
+  event.preventDefault();
+  changeZoom((active.zoom ?? 100) - Math.sign(event.deltaY) * 10);
+}
 
 function disposePdf() {
+  clearTimeout(zoomTimer);
   ++pdfGeneration;
   ++pageGeneration;
   pageRender?.cancel();
@@ -485,7 +517,7 @@ async function loadPdf(tab) {
   }
 }
 
-async function drawPdfPage(tab) {
+async function drawPdfPage(tab, resetScroll = true) {
   const generation = ++pageGeneration;
   pageRender?.cancel();
   try {
@@ -493,7 +525,7 @@ async function drawPdfPage(tab) {
     const page = await pdfDocument.getPage(number);
     if (generation !== pageGeneration) return;
     const natural = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: Math.min(1.75, 1600 / Math.max(natural.width, natural.height)) });
+    const viewport = page.getViewport({ scale: Math.min(1.75 * (tab.zoom ?? 100) / 100, 2600 / Math.max(natural.width, natural.height)) });
     const canvas = document.createElement('canvas');
     canvas.width = Math.ceil(viewport.width);
     canvas.height = Math.ceil(viewport.height);
@@ -503,7 +535,7 @@ async function drawPdfPage(tab) {
     await pageRender.promise;
     if (generation !== pageGeneration) return;
     get('pdf-page').replaceChildren(canvas);
-    get('pdf-scroll').scrollTop = 0;
+    if (resetScroll) get('pdf-scroll').scrollTop = get('pdf-scroll').scrollLeft = 0;
     get('page-count').textContent = `${number} / ${pdfDocument.numPages}`;
     get('previous').disabled = number === 1;
     get('next').disabled = number === pdfDocument.numPages;
@@ -567,6 +599,8 @@ const commands = {
 };
 for (const id of ['open-folder', 'save', 'compile']) get(id).addEventListener('click', commands[id]);
 get('workspace-name').addEventListener('click', () => selectFolder(''));
+for (const viewport of [source, get('pdf-scroll')]) viewport.addEventListener('wheel', controlScroll, { passive: false });
+for (const id of ['source-zoom', 'pdf-zoom']) get(id).addEventListener('click', () => changeZoom(100));
 attachItemMenu(document.querySelector('.files'), { kind: 'root', path: '' });
 get('refresh-pdf').addEventListener('click', () => { if (active?.kind === 'pdf') void loadPdf(active); });
 get('previous').addEventListener('click', () => { if (pdfDocument && active.page > 1) { active.page--; void drawPdfPage(active); } });

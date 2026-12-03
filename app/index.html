@@ -30,7 +30,10 @@
     <div class="documents">
       <div class="tabs" id="tabs" role="tablist" aria-label="Open documents"></div>
       <section id="source-panel" role="tabpanel" aria-label="LaTeX editor">
-        <div class="pane-heading source-heading"><label id="source-name" for="source">main.tex</label><span id="source-state"></span></div>
+        <div class="pane-heading source-heading">
+          <label id="source-name" for="source">main.tex</label>
+          <div class="pane-actions"><span id="source-state"></span><button id="source-zoom" aria-label="Reset LaTeX zoom" title="Reset LaTeX zoom (Control-scroll to zoom)">100%</button></div>
+        </div>
         <textarea id="source" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
         <details id="errors" hidden><summary>Compiler output</summary><pre id="log"></pre></details>
       </section>
@@ -42,6 +45,7 @@
             <span id="page-count" aria-live="polite"></span>
             <button id="next" aria-label="Next page">›</button>
           </div>
+          <button id="pdf-zoom" aria-label="Reset PDF zoom" title="Reset PDF zoom (Control-scroll to zoom)">100%</button>
           <button id="refresh-pdf">Reload PDF</button>
         </div>
         <div id="pdf-scroll">

@@ -23,7 +23,8 @@
 body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; color: var(--text); background: var(--background); }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.65rem 1rem; border-bottom: 1px solid var(--line); }
 .toolbar-actions { display: flex; align-items: center; gap: 0.55rem; }
-#save, #refresh-pdf { border-color: var(--line); }
+#save, #refresh-pdf, #source-zoom, #pdf-zoom { border-color: var(--line); }
+#source-zoom, #pdf-zoom { min-width: 4.1em; padding-inline: 0.4rem; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
 button { font: inherit; color: inherit; background: transparent; padding: 0.36rem 0.75rem; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
 button:disabled { cursor: default; opacity: 0.5; }
 button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
@@ -68,9 +69,10 @@ section { display: flex; flex-direction: column; }
 .pane-heading { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; min-height: 42px; margin: 0; padding: 0.45rem 0.85rem; border-bottom: 1px solid var(--line); font-size: 1rem; font-weight: 600; }
 .pdf-heading h2 { flex: 1; min-width: 0; margin: 0; font-size: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .source-heading label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pane-actions { display: flex; align-items: center; gap: 0.6rem; }
 .source-heading span { font-weight: 400; color: var(--muted); white-space: nowrap; }
 textarea:disabled { opacity: 0.7; }
-textarea { display: block; flex: 1 1 auto; min-height: 0; resize: none; border: 0; padding: 1rem; background: var(--paper); color: var(--text); font: 14px/1.65 ui-monospace, Menlo, monospace; tab-size: 2; }
+textarea { display: block; flex: 1 1 auto; min-height: 0; resize: none; border: 0; padding: 1rem; background: var(--paper); color: var(--text); font: 14px/1.65 ui-monospace, Menlo, monospace; font-size: calc(14px * var(--source-zoom, 1)); tab-size: 2; }
 details { max-height: 40%; overflow: auto; border-top: 1px solid var(--line); padding: 0.7rem 1rem; }
 summary { cursor: pointer; font-weight: 600; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -78,7 +80,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .page-controls button { background: var(--paper); border-color: var(--line); padding: 0.2rem 0.45rem; font-size: 1.15rem; line-height: 1; }
 #pdf-scroll { overflow: auto; flex: 1 1 auto; padding: 1rem 1.5rem; text-align: center; }
 #pdf-message { margin-top: 3rem; color: var(--muted); }
-canvas { display: block; width: 100%; max-width: 700px; height: auto; margin: 0 auto; background: #fff; box-shadow: 0 2px 14px #0003; }
+#pdf-page canvas { display: block; width: calc(min(100%, 700px) * var(--pdf-zoom, 1)); height: auto; margin: 0 auto; background: #fff; box-shadow: 0 2px 14px #0003; }
 footer { padding: 0.45rem 1rem; border-top: 1px solid var(--line); color: var(--muted); }
 dialog { min-width: min(360px, 80vw); padding: 1rem; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); color: var(--text); }
 dialog::backdrop { background: #0005; }

@@ -1,6 +1,6 @@
 # LaTeX Desk — tabbed desktop workspace
 
-A standalone macOS app with a **Files** sidebar and document tabs for `.tex` and `.pdf` files. Choose **File → Open Folder…** (⌘O) or use the sidebar button. Click a file to open it in a tab; clicking it again selects the existing tab. PDF tabs have page controls and a **Reload PDF** button. Hidden entries and symbolic links are not shown.
+A standalone macOS app with a **Files** sidebar and document tabs for `.tex` and `.pdf` files. Choose **File → Open Folder…** (⌘O) or use the sidebar button. Click a file to open it in a tab; clicking it again selects the existing tab. PDF tabs have page controls and a **Reload PDF** button. Hold **Control** and scroll up or down over a LaTeX editor or PDF to zoom that tab. Click the zoom percentage to reset it to 100%. Hidden entries and symbolic links are not shown.
 
 Right-click (or Control-click) in the Files sidebar:
 
