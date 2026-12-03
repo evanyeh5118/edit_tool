@@ -2,12 +2,13 @@
 
 const { constants } = require('node:fs');
 const { createHash, randomUUID } = require('node:crypto');
-const { chmod, link, lstat, mkdir, open, opendir, realpath, rename, unlink, writeFile } = require('node:fs/promises');
+const { chmod, link, lstat, mkdir, open, opendir, realpath, rename, rmdir, unlink, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 
 const MAX_SOURCE = 1024 * 1024;
 const MAX_ENTRIES = 5000;
 const texFile = name => /\.tex$/i.test(name);
+const pdfFile = name => /\.pdf$/i.test(name);
 
 function validateName(name, latex = false) {
   if (typeof name !== 'string' || !name || name !== name.trim() || name.startsWith('.') || /[/:\x00-\x1f]/.test(name) || Buffer.byteLength(name) > 255) {
@@ -24,7 +25,7 @@ function validateSource(source) {
 
 const revisionOf = bytes => createHash('sha256').update(bytes).digest('hex');
 
-async function resolveEntry(root, relative, directory) {
+async function resolveEntry(root, relative, directory, accepts = texFile) {
   if (typeof relative !== 'string' || relative.includes('\0') || (!relative && !directory)) {
     throw new Error('Invalid workspace entry.');
   }
@@ -41,8 +42,8 @@ async function resolveEntry(root, relative, directory) {
   }
   const resolved = await realpath(current);
   const within = path.relative(root, resolved);
-  if (within === '..' || within.startsWith(`..${path.sep}`) || path.isAbsolute(within) || (!directory && !texFile(resolved))) {
-    throw new Error('The entry is not a LaTeX file or folder in this workspace.');
+  if (within === '..' || within.startsWith(`..${path.sep}`) || path.isAbsolute(within) || (!directory && !accepts(resolved))) {
+    throw new Error('The entry is not a supported file or folder in this workspace.');
   }
   return resolved;
 }
@@ -61,12 +62,13 @@ class Workspace {
     const folder = await opendir(await resolveEntry(this.root, relative, true));
     const entries = [];
     for await (const item of folder) {
-      if (item.name.startsWith('.') || (!item.isDirectory() && !(item.isFile() && texFile(item.name)))) continue;
+      const kind = item.isDirectory() ? 'folder' : item.isFile() ? (texFile(item.name) ? 'tex' : pdfFile(item.name) ? 'pdf' : null) : null;
+      if (item.name.startsWith('.') || !kind) continue;
       if (entries.length >= MAX_ENTRIES) throw new Error(`This folder has more than ${MAX_ENTRIES} visible entries.`);
-      entries.push({ name: item.name, path: relative ? `${relative}/${item.name}` : item.name, kind: item.isDirectory() ? 'folder' : 'tex' });
+      entries.push({ name: item.name, path: relative ? `${relative}/${item.name}` : item.name, kind });
     }
     return entries.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
+      if ((a.kind === 'folder') !== (b.kind === 'folder')) return a.kind === 'folder' ? -1 : 1;
       return a.name.localeCompare(b.name, undefined, { numeric: true });
     });
   }
@@ -140,11 +142,20 @@ class Workspace {
     return { revision: revisionOf(source) };
   }
 
-  async renameFile(relative, name) {
-    const old = await resolveEntry(this.root, relative, false);
+  async renameItem(relative, name, kind = 'tex') {
+    if (!['tex', 'pdf', 'folder'].includes(kind) || !relative) throw new Error('Choose a file or subfolder to rename.');
+    const folder = kind === 'folder';
+    const old = await resolveEntry(this.root, relative, folder, kind === 'pdf' ? pdfFile : texFile);
     const parent = path.posix.dirname(relative);
-    const entry = await this.target(parent === '.' ? '' : parent, name, true);
-    if (entry.path !== relative) {
+    if (kind === 'pdf' && !pdfFile(name)) name = `${validateName(name)}.pdf`;
+    const entry = await this.target(parent === '.' ? '' : parent, name, kind === 'tex');
+    if (entry.path === relative) return { name: entry.name, path: entry.path };
+    if (folder) {
+      // Reserve the new name exclusively before replacing our own empty directory.
+      await mkdir(entry.target);
+      try { await rename(old, entry.target); }
+      catch (error) { await rmdir(entry.target).catch(() => {}); throw error; }
+    } else {
       // The destination must be unused; link fails rather than replacing it.
       await link(old, entry.target);
       try { await unlink(old); }
@@ -153,8 +164,57 @@ class Workspace {
     return { name: entry.name, path: entry.path };
   }
 
-  async reveal(relative) {
-    return resolveEntry(this.root, relative, false);
+  async renameFile(relative, name) {
+    return this.renameItem(relative, name, 'tex');
+  }
+
+  async publishPdf(relative, pdf) {
+    if (!Buffer.isBuffer(pdf) || pdf.length > 16 * 1024 * 1024 || pdf.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      throw new Error('The compiler did not produce a valid PDF for publishing.');
+    }
+    const source = await resolveEntry(this.root, relative, false);
+    const destination = source.replace(/\.tex$/i, '.pdf');
+    const temp = path.join(path.dirname(source), `.latex-desk-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temp, pdf, { flag: 'wx' });
+      await resolveEntry(this.root, relative, false);
+      const existing = await lstat(destination).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (existing && (!existing.isFile() || (existing.mode & 0o222) === 0)) {
+        throw new Error('The PDF output path is not a writable regular file.');
+      }
+      if (existing) await chmod(temp, existing.mode & 0o777);
+      await rename(temp, destination);
+    } finally { await unlink(temp).catch(() => {}); }
+    return relative.replace(/\.tex$/i, '.pdf');
+  }
+
+  async readPdf(relative) {
+    const target = await resolveEntry(this.root, relative, false, pdfFile);
+    const file = await open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const limit = 32 * 1024 * 1024;
+      const info = await file.stat();
+      if (!info.isFile() || info.size > limit) throw new Error('Only PDF files up to 32 MiB can be opened.');
+      const bytes = Buffer.allocUnsafe(info.size);
+      let filled = 0;
+      while (filled < bytes.length) {
+        const { bytesRead } = await file.read(bytes, filled, bytes.length - filled, null);
+        if (!bytesRead) break;
+        filled += bytesRead;
+      }
+      if (!bytes.subarray(0, filled).subarray(0, 1024).includes('%PDF-')) throw new Error('This file is not a PDF.');
+      return bytes.subarray(0, filled);
+    } finally { await file.close(); }
+  }
+
+  async reveal(relative, allowPdf = false) {
+    return resolveEntry(this.root, relative, false, name => texFile(name) || (allowPdf && pdfFile(name)));
+  }
+
+  async revealFolder(relative) {
+    return resolveEntry(this.root, relative, true);
   }
 
   async locationForSave(absolute) {

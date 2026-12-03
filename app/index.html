@@ -11,11 +11,10 @@
     <strong>LaTeX Desk</strong>
     <div class="toolbar-actions">
       <button id="save" title="Save (⌘S)">Save</button>
-      <button id="toggle-preview" aria-controls="pdf-panel" aria-expanded="true">Hide PDF</button>
       <button id="compile" class="primary" title="Compile PDF (⌘↵)">Compile PDF <small>⌘↵</small></button>
     </div>
   </header>
-  <main id="workspace" class="workspace">
+  <main class="workspace">
     <aside class="files" aria-labelledby="files-title">
       <div class="pane-heading files-heading">
         <h2 id="files-title">Files</h2>
@@ -23,36 +22,35 @@
       </div>
       <button id="workspace-name" class="sidebar-note" title="Select the workspace root" disabled>No workspace folder is open.</button>
       <div class="file-actions" id="file-actions" hidden>
-        <button id="new-file">New File…</button><button id="new-folder">New Folder…</button>
+        <p>Right-click a file or folder for actions.</p>
         <p id="creation-folder" aria-live="polite">Create in: workspace root</p>
       </div>
-      <div id="file-tree"><div class="file-entry" aria-current="true">main.tex <span>Scratch</span></div></div>
+      <div id="file-tree"></div>
     </aside>
-    <section id="source-panel" aria-label="LaTeX editor">
-      <div class="pane-heading source-heading"><label id="source-name" for="source">main.tex</label><span id="source-state">Not saved</span></div>
-      <textarea id="source" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
-      <details id="errors" hidden><summary>Compiler output</summary><pre id="log"></pre></details>
-    </section>
-    <div id="preview-divider" class="divider" role="separator" tabindex="0" aria-label="PDF preview width"
-         aria-controls="pdf-panel" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="480" aria-valuenow="300"></div>
-    <section id="pdf-panel" aria-labelledby="pdf-title">
-      <div class="pane-heading preview-heading">
-        <h2 id="pdf-title">PDF preview</h2>
-        <div class="page-controls" id="page-controls" hidden>
-          <button id="previous" aria-label="Previous page">‹</button>
-          <span id="page-count" aria-live="polite"></span>
-          <button id="next" aria-label="Next page">›</button>
+    <div class="documents">
+      <div class="tabs" id="tabs" role="tablist" aria-label="Open documents"></div>
+      <section id="source-panel" role="tabpanel" aria-label="LaTeX editor">
+        <div class="pane-heading source-heading"><label id="source-name" for="source">main.tex</label><span id="source-state"></span></div>
+        <textarea id="source" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
+        <details id="errors" hidden><summary>Compiler output</summary><pre id="log"></pre></details>
+      </section>
+      <section id="pdf-panel" role="tabpanel" aria-label="PDF viewer" hidden>
+        <div class="pane-heading pdf-heading">
+          <h2 id="pdf-title">PDF</h2>
+          <div class="page-controls" id="page-controls" hidden>
+            <button id="previous" aria-label="Previous page">‹</button>
+            <span id="page-count" aria-live="polite"></span>
+            <button id="next" aria-label="Next page">›</button>
+          </div>
+          <button id="refresh-pdf">Reload PDF</button>
         </div>
-      </div>
-      <div class="preview-meta">
-        <div id="preview-target">main.tex (scratch)</div>
-        <div class="preview-build"><span id="preview-build" role="status">Not compiled</span><time id="preview-built-at" hidden></time></div>
-      </div>
-      <div id="pdf-scroll">
-        <p id="pdf-empty">Compile the LaTeX source to preview it here.</p>
-        <div id="pdf-page"></div>
-      </div>
-    </section>
+        <div id="pdf-scroll">
+          <p id="pdf-message" role="status">Loading PDF…</p>
+          <div id="pdf-page"></div>
+        </div>
+      </section>
+      <section id="empty-panel" hidden><p>Choose a .tex or .pdf file from the sidebar.</p></section>
+    </div>
   </main>
   <footer id="status" role="status" aria-live="polite">Ready</footer>
   <dialog id="name-dialog" aria-labelledby="name-title">

@@ -2,19 +2,17 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { access, mkdtemp, mkdir, readFile, rm, writeFile } = require('node:fs/promises');
+const { access, mkdtemp, mkdir, readFile, readdir, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { _electron } = require('playwright');
 const path = require('node:path');
 
-const TWO_PAGES = String.raw`\documentclass{article}
+const ONE_PAGE = String.raw`\documentclass{article}
 \begin{document}
 First page.
-\newpage
-Second page.
 \end{document}`;
-
-const INVALID = TWO_PAGES.replace('First page.', '\\undefinedTestMacro');
+const TWO_PAGES = ONE_PAGE.replace('\\end{document}', '\\newpage\nSecond page.\n\\end{document}');
+const INVALID = ONE_PAGE.replace('First page.', '\\undefinedTestMacro');
 
 async function hasMacTeX() {
   if (process.platform !== 'darwin') return false;
@@ -24,7 +22,7 @@ async function hasMacTeX() {
   } catch { return false; }
 }
 
-async function launch(t, profile) {
+async function launch(profile) {
   const executablePath = process.env.LATEX_DESK_TEST_APP;
   const managed = !profile;
   profile ??= await mkdtemp(path.join(tmpdir(), 'latex-desk-profile-'));
@@ -34,8 +32,127 @@ async function launch(t, profile) {
   return electron;
 }
 
+async function openFolder(electron, root) {
+  await electron.evaluate(({ dialog }, folder) => {
+    let opened = false;
+    dialog.showOpenDialog = async (_window, options) => {
+      if (!options.properties.includes('openDirectory')) throw new Error('Expected a folder chooser');
+      if (opened) return { canceled: true, filePaths: [] };
+      opened = true;
+      return { canceled: false, filePaths: [folder] };
+    };
+  }, root);
+  const page = await electron.firstWindow();
+  await page.getByRole('button', { name: 'Open Folder…' }).click();
+  await page.getByRole('button', { name: path.basename(root), exact: true }).waitFor();
+  return page;
+}
+
+function fileMenu(electron, label) {
+  return electron.evaluate(({ Menu, BrowserWindow }, command) => {
+    const file = Menu.getApplicationMenu().items.find(item => item.label === 'File');
+    file.submenu.items.find(item => item.label === command).click({}, BrowserWindow.getAllWindows()[0]);
+  }, label);
+}
+
+async function fixture(t, name) {
+  const root = await mkdtemp(path.join(tmpdir(), `latex-desk-${name}-`));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  return root;
+}
+
+function tab(page, name) {
+  return page.getByRole('tab', { name, exact: true });
+}
+
+async function waitReady(page) {
+  await page.waitForFunction(() => !document.getElementById('open-folder').disabled);
+}
+
+test('native sidebar menus target root, folders, and inactive files correctly', { timeout: 45_000 }, async t => {
+  const root = await fixture(t, 'item-menu');
+  await mkdir(path.join(root, 'Drafts'));
+  await writeFile(path.join(root, 'active.tex'), '% Active');
+  await writeFile(path.join(root, 'Drafts', 'existing.tex'), '% Existing');
+  await writeFile(path.join(root, 'Drafts', 'sample.pdf'), '%PDF-1.7\n');
+  const electron = await launch();
+  t.after(() => electron.close());
+  const page = await openFolder(electron, root);
+  await electron.evaluate(({ Menu, shell, dialog }) => {
+    Menu.prototype.popup = function (options) {
+      globalThis.lastPopupLabels = this.items.map(item => item.label).filter(Boolean);
+      this.items.find(item => item.label === globalThis.nextPopupAction)?.click({}, options.window);
+      options.callback();
+    };
+    shell.showItemInFolder = target => { globalThis.menuRevealed = target; };
+    dialog.showMessageBox = async () => ({ response: 1 });
+  });
+  const rootButton = page.getByRole('button', { name: path.basename(root), exact: true });
+  const folder = name => page.locator('summary').filter({ hasText: name });
+  const file = relative => page.getByTitle(relative, { exact: true }).and(page.locator('.tree-file'));
+  async function pick(target, action, labels) {
+    await electron.evaluate((_electron, selection) => { globalThis.nextPopupAction = selection; globalThis.lastPopupLabels = undefined; }, action);
+    await target.click({ button: 'right' });
+    const shown = await electron.evaluate(async () => {
+      for (let i = 0; i < 100 && !globalThis.lastPopupLabels; i++) await new Promise(resolve => setTimeout(resolve, 10));
+      return globalThis.lastPopupLabels;
+    });
+    assert.deepEqual(shown, labels);
+  }
+  async function nameEntry(name) {
+    await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill(name);
+    await page.getByRole('button', { name: 'Continue' }).click();
+  }
+  const rootMenu = ['New File…', 'New Folder…', 'Reveal in Finder'];
+  const folderMenu = ['New File…', 'New Folder…', 'Rename…', 'Reveal in Finder'];
+  const fileMenu = ['Open', 'Rename…', 'Reveal in Finder'];
+  await pick(rootButton, 'New Folder…', rootMenu);
+  await nameEntry('Archive');
+  await folder('Archive').waitFor();
+  await pick(rootButton, 'New File…', rootMenu);
+  await nameEntry('root-note');
+  await page.getByText('Created root-note.tex', { exact: true }).waitFor();
+  await pick(folder('Drafts'), 'New Folder…', folderMenu);
+  await nameEntry('Sub');
+  await folder('Sub').waitFor();
+  await pick(folder('Sub'), 'New File…', folderMenu);
+  await nameEntry('inside');
+  await page.getByText('Created Drafts/Sub/inside.tex', { exact: true }).waitFor();
+  assert.match(await readFile(path.join(root, 'Drafts', 'Sub', 'inside.tex'), 'utf8'), /documentclass/);
+
+  await pick(file('Drafts/existing.tex'), 'Open', fileMenu);
+  const existing = page.getByRole('textbox', { name: 'existing.tex' });
+  await existing.fill('% Keep this in memory');
+  await file('active.tex').click();
+  await pick(file('Drafts/existing.tex'), 'Rename…', fileMenu);
+  await nameEntry('updated');
+  await tab(page, 'updated.tex (modified)').waitFor();
+  assert.equal(await tab(page, 'active.tex').getAttribute('aria-selected'), 'true');
+  await pick(file('Drafts/sample.pdf'), 'Rename…', fileMenu);
+  await nameEntry('preview');
+  await file('Drafts/preview.pdf').waitFor();
+
+  for (const [locator, labels, suffix] of [[rootButton, rootMenu, path.basename(root)], [folder('Drafts'), folderMenu, 'Drafts'], [file('Drafts/updated.tex'), fileMenu, 'Drafts/updated.tex']]) {
+    await pick(locator, 'Reveal in Finder', labels);
+    await waitReady(page);
+    assert.ok((await electron.evaluate(() => globalThis.menuRevealed))?.endsWith(`/${suffix}`));
+  }
+  await tab(page, 'updated.tex (modified)').click();
+  await pick(folder('Drafts'), 'Rename…', folderMenu);
+  await nameEntry('Revised');
+  await page.getByText('Renamed to Revised', { exact: true }).waitFor();
+  assert.equal(await page.getByRole('textbox', { name: 'updated.tex' }).inputValue(), '% Keep this in memory');
+  assert.equal(await tab(page, 'updated.tex (modified)').getAttribute('title'), 'Revised/updated.tex');
+  await file('Revised/preview.pdf').waitFor();
+  const remembered = await electron.evaluate(async ({ app }) => {
+    const { readFile } = process.getBuiltinModule('node:fs/promises');
+    return JSON.parse(await readFile(`${app.getPath('userData')}/workspace.json`, 'utf8'));
+  });
+  assert.equal(remembered.file, 'Revised/updated.tex');
+});
+
 test('remembers a nested file across launches and handles missing workspace entries', { timeout: 65_000 }, async t => {
-  const base = await mkdtemp(path.join(tmpdir(), 'latex-desk-memory-'));
+  const base = await fixture(t, 'memory');
   const root = path.join(base, 'Research');
   const profile = path.join(base, 'Profile');
   const nested = path.join(root, 'Sections', 'Introduction');
@@ -44,29 +161,17 @@ test('remembers a nested file across launches and handles missing workspace entr
   await mkdir(profile);
   await writeFile(file, '% Saved source');
   let electron;
-  t.after(async () => { if (electron) await electron.close(); await rm(base, { recursive: true, force: true }); });
-  const start = async () => {
-    electron = await launch(t, profile);
-    return electron.firstWindow();
-  };
+  t.after(async () => { if (electron) await electron.close(); });
+  const start = async () => { electron = await launch(profile); return electron.firstWindow(); };
   const stop = async () => { await electron.close(); electron = undefined; };
-
-  let page = await start();
-  await electron.evaluate(({ dialog }, folder) => {
-    let opened = false;
-    dialog.showOpenDialog = async () => {
-      if (opened) return { canceled: true, filePaths: [] };
-      opened = true;
-      return { canceled: false, filePaths: [folder] };
-    };
-  }, root);
-  await page.getByRole('button', { name: 'Open Folder…' }).click();
+  await start();
+  let page = await openFolder(electron, root);
   await page.locator('summary', { hasText: 'Sections' }).click();
   await page.locator('summary', { hasText: 'Introduction' }).click();
   await page.getByRole('button', { name: 'motivation.tex' }).click();
   await page.getByRole('textbox', { name: 'motivation.tex' }).waitFor();
   await page.getByRole('button', { name: 'Open Folder…' }).click();
-  await page.waitForFunction(() => !document.getElementById('open-folder').disabled);
+  await waitReady(page);
   assert.equal(await page.getByRole('textbox', { name: 'motivation.tex' }).inputValue(), '% Saved source');
   await stop();
 
@@ -75,9 +180,10 @@ test('remembers a nested file across launches and handles missing workspace entr
   const restored = page.getByRole('textbox', { name: 'motivation.tex' });
   await restored.waitFor();
   assert.equal(await restored.inputValue(), '% Changed while the app was closed');
-  await page.getByRole('button', { name: 'motivation.tex' }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'motivation.tex' }).getAttribute('aria-current'), 'true');
-  assert.equal(await page.locator('#preview-build').innerText(), 'Not compiled');
+  const sidebar = page.getByRole('button', { name: 'motivation.tex', exact: true });
+  await sidebar.waitFor();
+  assert.equal(await sidebar.getAttribute('aria-current'), 'true');
+  assert.equal(await page.getByRole('tab').count(), 1);
   await stop();
 
   await rm(file);
@@ -95,216 +201,190 @@ test('remembers a nested file across launches and handles missing workspace entr
   await stop();
 });
 
-test('three-pane desktop workspace resizes, renders LaTeX beside the editor, and retains the last successful preview', { timeout: 40_000 }, async t => {
+test('opens two source buffers, compiles beside the source, navigates the PDF tab, and preserves output on failure', { timeout: 45_000 }, async t => {
   if (!(await hasMacTeX())) return t.skip('Requires macOS with MacTeX and sandbox-exec');
-  const electron = await launch(t);
+  const root = await fixture(t, 'pdf-tabs');
+  const chapters = path.join(root, 'Chapters');
+  await mkdir(chapters);
+  const input = path.join(chapters, 'intro.tex');
+  const output = path.join(chapters, 'intro.pdf');
+  await writeFile(input, ONE_PAGE);
+  await writeFile(path.join(root, 'paper.tex'), '% Original paper');
+  const electron = await launch();
   t.after(() => electron.close());
+  await electron.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
   const page = await electron.firstWindow();
-  const errors = [];
-  page.on('pageerror', error => errors.push(error.message));
-  assert.equal(await page.title(), 'LaTeX Desk');
   assert.equal(new URL(page.url()).protocol, 'latexdesk:');
-  const source = page.getByRole('textbox', { name: 'main.tex' });
-  const starter = await source.inputValue();
-  const sidebar = page.getByRole('complementary', { name: 'Files' });
-  const preview = page.getByRole('region', { name: 'PDF preview' });
-  const divider = page.getByRole('separator', { name: 'PDF preview width' });
-  assert.ok((await sidebar.boundingBox()).x < (await source.boundingBox()).x);
-  assert.ok((await source.boundingBox()).x < (await preview.boundingBox()).x);
-  const initial = (await preview.boundingBox()).width;
-  await divider.press('ArrowLeft');
-  assert.equal((await preview.boundingBox()).width, initial + 24);
-  const grip = await divider.boundingBox();
-  await page.mouse.move(grip.x + grip.width / 2, grip.y + 30);
-  await page.mouse.down();
-  await page.mouse.move(grip.x + grip.width / 2 + 40, grip.y + 30);
-  await page.mouse.up();
-  const resized = (await preview.boundingBox()).width;
-  assert.equal(resized, initial + 24 - 40);
-  await page.getByRole('button', { name: 'Hide PDF' }).click();
-  assert.equal(await preview.isVisible(), false);
-  assert.equal(await divider.isVisible(), false);
-  const expanded = (await source.boundingBox()).width;
-  await page.getByRole('button', { name: 'Show PDF' }).click();
-  assert.equal((await preview.boundingBox()).width, resized);
-  assert.ok((await source.boundingBox()).width < expanded);
-  await source.fill(TWO_PAGES);
   await page.getByRole('button', { name: /Compile PDF/ }).click();
-  await preview.getByRole('img', { name: 'PDF page 1' }).waitFor({ timeout: 15_000 });
-  assert.equal(await source.isVisible(), true);
-  assert.equal(await preview.locator('#preview-target').innerText(), 'main.tex (scratch)');
-  assert.equal(await preview.locator('#preview-build').innerText(), 'Up to date');
-  assert.ok(await preview.locator('time').getAttribute('datetime'));
+  await page.getByText('Save the LaTeX document before compiling.', { exact: true }).waitFor();
+  await openFolder(electron, root);
+  await page.getByRole('button', { name: 'paper.tex' }).click();
+  const paper = page.getByRole('textbox', { name: 'paper.tex' });
+  await paper.fill('% Unsaved paper edit');
+  await page.locator('summary', { hasText: 'Chapters' }).click();
+  await page.getByRole('button', { name: 'intro.tex' }).click();
+  const intro = page.getByRole('textbox', { name: 'intro.tex' });
+  await intro.fill(TWO_PAGES);
+  await fileMenu(electron, 'Compile PDF');
+  await page.getByText('Compiled Chapters/intro.pdf', { exact: true }).waitFor();
+  assert.equal(await intro.evaluate(element => element === document.activeElement), true);
+  assert.equal(await tab(page, 'intro.tex (modified)').getAttribute('aria-selected'), 'true');
+  assert.equal(await tab(page, 'intro.pdf').count(), 0);
+  const firstPdf = await readFile(output);
+  assert.equal(firstPdf.subarray(0, 5).toString(), '%PDF-');
+  assert.deepEqual((await readdir(chapters)).sort(), ['intro.pdf', 'intro.tex']);
+  assert.equal(await readFile(input, 'utf8'), ONE_PAGE);
+
+  await page.getByRole('button', { name: 'intro.pdf' }).click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
   assert.equal(await page.locator('#page-count').innerText(), '1 / 2');
-  assert.equal(await page.locator('canvas').evaluate(canvas => {
-    const { data } = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height);
-    for (let i = 0; i < data.length; i += 4) if (data[i] < 100 && data[i + 3] > 200) return true;
-    return false;
-  }), true, 'the PDF page should contain ink, not a blank canvas');
+  assert.equal(await intro.isVisible(), false);
   await page.getByRole('button', { name: 'Next page' }).click();
   await page.getByRole('img', { name: 'PDF page 2' }).waitFor();
-  await source.fill(INVALID);
-  assert.equal(await preview.locator('#preview-build').innerText(), 'Stale · source changed');
+  await tab(page, 'paper.tex (modified)').click();
+  assert.equal(await paper.inputValue(), '% Unsaved paper edit');
+  await tab(page, 'intro.tex (modified)').click();
+  assert.equal(await intro.inputValue(), TWO_PAGES);
+  await intro.fill(ONE_PAGE);
   await fileMenu(electron, 'Compile PDF');
-  await page.getByText('Compilation failed · Showing last successful PDF').waitFor();
-  assert.equal(await preview.locator('#preview-build').innerText(), 'Stale · build failed');
-  assert.equal(await source.evaluate(element => element === document.activeElement), true);
+  await page.getByText('Compiled Chapters/intro.pdf', { exact: true }).waitFor();
+  assert.equal(await intro.isVisible(), true);
+  const lastGood = await readFile(output);
+  assert.notDeepEqual(lastGood, firstPdf);
+  await tab(page, 'intro.pdf').click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
+  assert.equal(await page.locator('#page-count').innerText(), '1 / 1');
+
+  await tab(page, 'intro.tex').click();
+  await intro.fill(INVALID);
+  await fileMenu(electron, 'Compile PDF');
+  await page.getByText('Compilation failed for Chapters/intro.tex. Existing PDF unchanged.').waitFor();
   assert.match(await page.locator('#log').innerText(), /Undefined control sequence/i);
-  assert.equal(await preview.getByRole('img', { name: 'PDF page 2' }).isVisible(), true);
-  assert.deepEqual(errors, []);
-  await source.fill(starter);
+  assert.deepEqual(await readFile(output), lastGood);
+  await tab(page, 'intro.pdf').click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
+  assert.equal(await tab(page, 'intro.pdf').count(), 1);
 });
 
-test('opens a selected folder, browses a subfolder, and switches source without writing files', { timeout: 40_000 }, async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'latex-desk-workspace-'));
-  const paper = path.join(root, 'paper.tex');
-  await mkdir(path.join(root, 'Chapters'));
-  await writeFile(paper, TWO_PAGES);
-  await writeFile(path.join(root, 'notes.txt'), 'not a LaTeX file');
-  await writeFile(path.join(root, 'Chapters', 'intro.tex'), '% Introduction\n');
-  const electron = await launch(t);
-  t.after(async () => { await electron.close(); await rm(root, { recursive: true, force: true }); });
-  await electron.evaluate(({ dialog }, folder) => {
-    dialog.showOpenDialog = async (_window, options) => {
-      if (!options.properties.includes('openDirectory')) throw new Error('Expected a folder chooser');
-      return { canceled: false, filePaths: [folder] };
-    };
-    let discardAttempts = 0;
-    dialog.showMessageBox = async () => ({ response: discardAttempts++ === 0 ? 2 : 1 });
-  }, root);
-  const page = await electron.firstWindow();
-  await page.getByRole('button', { name: 'Open Folder…' }).click();
-  await page.getByText(path.basename(root), { exact: true }).waitFor();
-  assert.equal(await page.locator('#source').isDisabled(), true);
-  assert.equal(await page.getByText('notes.txt', { exact: true }).count(), 0);
-  await page.locator('summary', { hasText: 'Chapters' }).click();
-  const intro = page.getByRole('button', { name: 'intro.tex' });
-  await intro.waitFor();
-  await page.getByRole('button', { name: 'paper.tex' }).click();
-  const source = page.getByRole('textbox', { name: 'paper.tex' });
-  await source.waitFor();
-  assert.equal(await source.inputValue(), TWO_PAGES);
-  if (await hasMacTeX()) {
-    await page.getByRole('button', { name: /Compile PDF/ }).click();
-    await page.getByRole('img', { name: 'PDF page 1' }).waitFor({ timeout: 15_000 });
-  }
-  await source.fill('% Modified\n');
-  await intro.click();
-  await page.waitForFunction(() => !document.getElementById('source').readOnly);
-  assert.equal(await source.inputValue(), '% Modified\n');
-  await intro.click();
-  const newSource = page.getByRole('textbox', { name: 'intro.tex' });
-  await newSource.waitFor();
-  assert.equal(await newSource.inputValue(), '% Introduction\n');
-  assert.equal(await page.locator('#pdf-page canvas').count(), 0, await page.locator('#status').innerText());
-  assert.equal(await page.locator('#pdf-empty').isVisible(), true);
-  assert.equal(await page.locator('#preview-target').innerText(), 'Chapters/intro.tex');
-  assert.equal(await page.locator('#preview-build').innerText(), 'Not compiled');
-  assert.equal(await readFile(paper, 'utf8'), TWO_PAGES);
-  await page.getByRole('button', { name: 'paper.tex' }).click();
-  await source.waitFor();
-  assert.equal(await page.locator('#preview-target').innerText(), 'paper.tex');
-  if (await hasMacTeX()) {
-    await page.getByRole('img', { name: 'PDF page 1' }).waitFor({ timeout: 15_000 });
-    assert.equal(await page.locator('#preview-build').innerText(), 'Up to date');
-    assert.equal(await page.locator('#page-count').innerText(), '1 / 2');
-  }
-});
-
-test('a late PDF result never appears for a different file with the same name', { timeout: 40_000 }, async t => {
+test('a late build refreshes only the matching PDF path and preserves the selected tab', { timeout: 45_000 }, async t => {
   if (!(await hasMacTeX())) return t.skip('Requires macOS with MacTeX and sandbox-exec');
+  const root = await fixture(t, 'late-build');
   const { compileLatex } = require('../app/latex.cjs');
-  const pdf = await compileLatex(TWO_PAGES);
-  const root = await mkdtemp(path.join(tmpdir(), 'latex-desk-preview-race-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
+  const one = await compileLatex(ONE_PAGE);
+  const two = await compileLatex(TWO_PAGES);
   await mkdir(path.join(root, 'Other'));
-  await writeFile(path.join(root, 'paper.tex'), TWO_PAGES);
-  await writeFile(path.join(root, 'Other', 'paper.tex'), '% Different document');
-  const electron = await launch(t);
+  await writeFile(path.join(root, 'paper.tex'), ONE_PAGE);
+  await writeFile(path.join(root, 'paper.pdf'), one);
+  await writeFile(path.join(root, 'Other', 'paper.pdf'), one);
+  const electron = await launch();
   t.after(() => electron.close());
-  await electron.evaluate(({ dialog, ipcMain }, data) => {
-    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [data.root] });
+  const page = await openFolder(electron, root);
+  await electron.evaluate(({ ipcMain }, data) => {
+    const { writeFile } = process.getBuiltinModule('node:fs/promises');
     ipcMain.removeHandler('latex:compile');
-    ipcMain.handle('latex:compile', () => new Promise(resolve => {
-      globalThis.finishTestBuild = () => resolve({ pdf: new Uint8Array(Buffer.from(data.pdf, 'base64')) });
+    const outputs = data.outputs.map(pdf => Buffer.from(pdf, 'base64'));
+    ipcMain.handle('latex:compile', (_event, target) => new Promise(resolve => {
+      globalThis.finishTestBuild = async () => {
+        if (target !== 'paper.tex') throw new Error(`Unexpected build target: ${target}`);
+        await writeFile(`${data.root}/paper.pdf`, outputs.shift());
+        resolve({ output: 'paper.pdf' });
+      };
     }));
-  }, { root, pdf: pdf.toString('base64') });
-  const page = await electron.firstWindow();
-  await page.getByRole('button', { name: 'Open Folder…' }).click();
-  await page.getByRole('button', { name: 'paper.tex' }).click();
-  await page.getByRole('button', { name: /Compile PDF/ }).click();
-  await page.getByText('Compiling…', { exact: true }).first().waitFor();
+  }, { root, outputs: [two.toString('base64'), one.toString('base64')] });
+  const file = relative => page.getByTitle(relative, { exact: true }).and(page.locator('.tree-file'));
+  await file('paper.pdf').click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
   await page.locator('summary', { hasText: 'Other' }).click();
-  await page.getByTitle('Other/paper.tex', { exact: true }).and(page.getByRole('button')).click();
-  await page.waitForFunction(() => document.getElementById('preview-target').textContent === 'Other/paper.tex');
+  await file('Other/paper.pdf').click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
+  await file('paper.tex').click();
+  await fileMenu(electron, 'Compile PDF');
+  await page.getByText('Compiling paper.tex…', { exact: true }).waitFor();
+  await file('Other/paper.pdf').click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
   await electron.evaluate(() => globalThis.finishTestBuild());
-  await page.waitForFunction(() => !document.getElementById('compile').disabled);
-  assert.equal(await page.locator('#preview-build').innerText(), 'Not compiled');
-  assert.equal(await page.locator('#pdf-page canvas').count(), 0);
-  assert.equal(await page.locator('#source').inputValue(), '% Different document');
+  await page.getByText('Compiled paper.pdf', { exact: true }).waitFor();
+  assert.equal(await page.locator('#pdf-title').innerText(), 'Other/paper.pdf');
+  assert.equal(await page.locator('#page-count').innerText(), '1 / 1');
+  await file('paper.pdf').click();
+  await page.getByText('1 / 2', { exact: true }).waitFor();
+  await file('paper.tex').click();
+  await fileMenu(electron, 'Compile PDF');
+  await page.getByText('Compiling paper.tex…', { exact: true }).waitFor();
+  await file('paper.pdf').click();
+  await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
+  await electron.evaluate(() => globalThis.finishTestBuild());
+  await page.getByText('Compiled paper.pdf', { exact: true }).waitFor();
+  await page.getByText('1 / 1', { exact: true }).waitFor();
+  assert.equal(await page.locator('#pdf-title').innerText(), 'paper.pdf');
 });
 
-function fileMenu(electron, label) {
-  return electron.evaluate(({ Menu, BrowserWindow }, command) => {
-    const file = Menu.getApplicationMenu().items.find(item => item.label === 'File');
-    const item = file.submenu.items.find(item => item.label === command);
-    item.click({}, BrowserWindow.getAllWindows()[0]);
-  }, label);
-}
-
-test('creates, saves, renames, and protects edits on close in the desktop app', { timeout: 40_000 }, async t => {
-  const root = await mkdtemp(path.join(tmpdir(), 'latex-desk-file-actions-'));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const electron = await launch(t);
-  t.after(() => electron.close());
+test('creates, saves, renames, and protects dirty tabs on close and quit', { timeout: 55_000 }, async t => {
+  const root = await fixture(t, 'file-actions');
+  const electron = await launch();
+  let exited = false;
+  electron.once('close', () => { exited = true; });
+  t.after(async () => { if (!exited) await electron.close(); });
   await electron.evaluate(({ dialog, shell }, cwd) => {
     dialog.showSaveDialog = async () => ({ canceled: false, filePath: `${cwd}/scratch.tex` });
-    let attempts = 0;
-    dialog.showMessageBox = async () => ({ response: attempts++ === 0 ? 2 : 0 });
+    const responses = [2, 1, 0, 2, 0];
+    dialog.showMessageBox = async (_window, options) => {
+      (globalThis.prompts ??= []).push(options.message);
+      return { response: responses.shift() ?? 1 };
+    };
     shell.showItemInFolder = target => { globalThis.revealedFileForTest = target; };
   }, root);
   const page = await electron.firstWindow();
   await page.getByRole('textbox', { name: 'main.tex' }).fill('% Scratch content');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
-  await page.getByRole('button', { name: 'scratch.tex' }).waitFor();
-  assert.equal(await readFile(path.join(root, 'scratch.tex'), 'utf8'), '% Scratch content');
+  await tab(page, 'scratch.tex').waitFor();
 
   async function nameEntry(name) {
     await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill(name);
     await page.getByRole('button', { name: 'Continue' }).click();
   }
-  await page.getByRole('button', { name: 'New Folder…' }).click();
+  await fileMenu(electron, 'New Folder…');
   await nameEntry('Chapters');
   await page.getByText('Create in: Chapters').waitFor();
-  await page.getByRole('button', { name: 'New File…' }).click();
+  await fileMenu(electron, 'New File…');
   await nameEntry('intro');
-  const source = page.getByRole('textbox', { name: 'intro.tex' });
-  await source.fill('% Saved content');
+  const intro = page.getByRole('textbox', { name: 'intro.tex' });
+  const starter = await intro.inputValue();
+  await intro.fill('% First dirty draft');
+  await page.getByRole('button', { name: 'Close intro.tex', exact: true }).click();
+  await waitReady(page);
+  assert.equal(await intro.inputValue(), '% First dirty draft');
+  await page.getByRole('button', { name: 'Close intro.tex', exact: true }).click();
+  await tab(page, 'scratch.tex').waitFor();
+  await page.getByRole('button', { name: 'intro.tex', exact: true }).click();
+  assert.equal(await intro.inputValue(), starter);
+  await intro.fill('% Saved content');
   await page.getByRole('button', { name: 'Save', exact: true }).click();
   await page.getByText('Saved Chapters/intro.tex', { exact: true }).waitFor();
   await fileMenu(electron, 'Rename File…');
   await nameEntry('opening');
-  await page.getByRole('button', { name: 'opening.tex' }).waitFor();
+  await tab(page, 'opening.tex').waitFor();
   const finalPath = path.join(root, 'Chapters', 'opening.tex');
   assert.equal(await readFile(finalPath, 'utf8'), '% Saved content');
   await assert.rejects(readFile(path.join(root, 'Chapters', 'intro.tex')), { code: 'ENOENT' });
   await fileMenu(electron, 'Reveal in Finder');
-  await page.waitForFunction(() => !document.getElementById('source').readOnly);
-  const revealed = await electron.evaluate(() => globalThis.revealedFileForTest);
-  assert.ok(revealed?.endsWith('/Chapters/opening.tex'));
+  await waitReady(page);
+  assert.ok((await electron.evaluate(() => globalThis.revealedFileForTest))?.endsWith('/Chapters/opening.tex'));
 
-  // Reopen from the sidebar to verify the source is loaded from the renamed path on disk.
-  await page.getByRole('button', { name: 'scratch.tex' }).click();
-  await page.getByRole('textbox', { name: 'scratch.tex' }).waitFor();
-  await page.getByRole('button', { name: 'opening.tex' }).click();
+  await tab(page, 'scratch.tex').click();
+  await page.getByRole('textbox', { name: 'scratch.tex' }).fill('% Save the first tab');
+  await tab(page, 'opening.tex').click();
   const renamed = page.getByRole('textbox', { name: 'opening.tex' });
-  assert.equal(await renamed.inputValue(), '% Saved content');
-  await renamed.fill('% Save me before exiting');
-  const close = () => electron.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
-  await close();
-  await page.waitForFunction(() => !document.getElementById('source').readOnly);
-  assert.equal(await renamed.inputValue(), '% Save me before exiting');
+  await renamed.fill('% Save the second tab');
+  const quit = () => electron.evaluate(({ app }) => app.quit());
+  await quit();
+  await waitReady(page);
+  assert.equal(await readFile(path.join(root, 'scratch.tex'), 'utf8'), '% Save the first tab');
   assert.equal(await readFile(finalPath, 'utf8'), '% Saved content');
-  await Promise.all([page.waitForEvent('close'), close()]);
-  assert.equal(await readFile(finalPath, 'utf8'), '% Save me before exiting');
+  assert.equal(await renamed.inputValue(), '% Save the second tab');
+  assert.deepEqual((await electron.evaluate(() => globalThis.prompts)).slice(-2), ['Save changes to scratch.tex?', 'Save changes to Chapters/opening.tex?']);
+  const exit = new Promise(resolve => electron.once('close', resolve));
+  await quit().catch(error => { if (!/closed|destroyed/i.test(error.message)) throw error; });
+  await exit;
+  assert.equal(await readFile(finalPath, 'utf8'), '% Save the second tab');
 });

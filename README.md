@@ -1,12 +1,20 @@
-# LaTeX Desk — desktop workspace layout
+# LaTeX Desk — tabbed desktop workspace
 
-A standalone macOS app with a **Files** sidebar on the left, a **LaTeX** editor in the center, and a **PDF preview** on the right. Drag the divider (or focus it and use the arrow keys) to resize the preview, or use **Hide PDF** to give the editor more space.
+A standalone macOS app with a **Files** sidebar and document tabs for `.tex` and `.pdf` files. Choose **File → Open Folder…** (⌘O) or use the sidebar button. Click a file to open it in a tab; clicking it again selects the existing tab. PDF tabs have page controls and a **Reload PDF** button. Hidden entries and symbolic links are not shown.
 
-Choose **File → Open Folder…** (⌘O) or use the button in the sidebar. Expand a subfolder and click a `.tex` file to load it. Hidden entries and symbolic links are not shown. Click a folder name to set where **New File…** and **New Folder…** create entries; click the workspace name to select its root.
+Right-click (or Control-click) in the Files sidebar:
 
-On launch, LaTeX Desk reopens the last workspace and active `.tex` file from disk. If the file is missing, it opens the workspace without a selection; if the folder is unavailable, it starts with the scratch document. Unsaved buffers and PDFs are not restored. The workspace location is stored in `workspace.json` in LaTeX Desk’s macOS application-data directory.
+| Target | Menu actions |
+| --- | --- |
+| Workspace name or empty sidebar space | New File, New Folder, Reveal in Finder |
+| Subfolder | New File, New Folder, Rename, Reveal in Finder |
+| `.tex` or `.pdf` file | Open, Rename, Reveal in Finder |
 
-Use **Save** (⌘S) to write edits and **File → Save As…** (⇧⌘S) to save under a new name. Saving the scratch document opens a native save dialog and adopts the chosen parent folder as the workspace. When a workspace is open, new files and Save As stay inside it. **Rename File…** and **Reveal in Finder** act on the active file. The app has one active document and prompts **Save / Discard / Cancel** before switching away from unsaved edits, closing the window, or quitting. If another editor has changed the file on disk, Save refuses to overwrite that change; use Save As to preserve your buffer as a separate copy.
+New items go inside the clicked folder. Renaming a folder updates open tabs without losing their unsaved edits. The **File** menu remains available; its create commands use the folder last selected by clicking a folder name or the workspace root.
+
+On launch, LaTeX Desk reopens the last workspace and active `.tex` file from disk. If the file is missing, it opens the workspace without a selection; if the folder is unavailable, it starts with the scratch document. Other open tabs and unsaved buffers are not restored. The workspace location is stored in `workspace.json` in LaTeX Desk’s macOS application-data directory.
+
+Use **Save** (⌘S) to write edits and **File → Save As…** (⇧⌘S) to save under a new name. Saving the scratch document opens a native save dialog and adopts the chosen parent folder as the workspace. When a workspace is open, new files and Save As stay inside it. **Rename File…** and **Reveal in Finder** act on the active file. Each source tab keeps its own unsaved buffer while you switch tabs. **Close Tab** (⌘W) prompts **Save / Discard / Cancel** if that tab is modified. Changing workspaces, closing the window, or quitting checks every modified tab. If another editor has changed the file on disk, Save refuses to overwrite that change; use Save As to preserve your buffer as a separate copy.
 
 ## Launch
 
@@ -24,7 +32,7 @@ npm start         # development: open the desktop app
 npm run package   # create a local .app in dist/ for this Mac's architecture
 ```
 
-The package is for local testing, not a notarized distribution. No browser, local web server, Docker, or Python is needed. To build the current editor buffer, including unsaved edits, click **Compile PDF** (⌘↵). The right pane shows the active file, build status, and the time of the last successful build. Compiling does not switch away from the editor. If the source changes or a build fails, the last successful PDF is marked stale and compiler errors appear below the source. Switching files shows only the newly selected file’s preview, if it has a recent build cached in this window. Previews are not saved between sessions.
+The package is for local testing, not a notarized distribution. No browser, local web server, Docker, or Python is needed. Save an untitled document to a `.tex` file before compiling. Then click **Compile PDF** (⌘↵) to build the current editor buffer, including unsaved edits. A successful build writes `name.pdf` next to `name.tex` without saving the source buffer or leaving auxiliary files. If compilation fails, the previous PDF on disk is unchanged. Compiling does not switch away from the editor. Open the output `.pdf` from the Files sidebar to view it in its own tab. Recompiling refreshes only the matching PDF; it does not select the tab for you. Compiler errors appear below the source.
 
 The sandboxed compiler runs `latexmk` over one temporary `main.tex`, with shell escape and network disabled. External figures, `\input` files, bibliographies, and packages that need helper programs are outside this step.
 
@@ -40,4 +48,4 @@ The previous web prototype and its local data are preserved in [`legacy/`](legac
 npm test
 ```
 
-The tests cover workspace-scoped reads and writes, folder navigation, new files and folders, save and rename, close protection, and saving without overwriting another editor’s changes. They also cover resizing and toggling the preview, real MacTeX compilation, restoring a file’s last good PDF, and discarding a late build result after switching to another file. Tests requiring MacTeX and `sandbox-exec` skip compilation when the tools are unavailable. `LATEX_DESK_TEST_APP` can point to the executable inside a packaged `.app` to test the package instead of the source checkout.
+The tests cover workspace-scoped reads and writes, folder navigation, new files and folders, save and rename, close protection, and saving without overwriting another editor’s changes. They also cover real MacTeX compilation, independent dirty buffers, opening PDFs in their own tabs, refreshing only the matching output, and keeping the last good PDF on disk after a failed build. Tests requiring MacTeX and `sandbox-exec` skip compilation when the tools are unavailable. `LATEX_DESK_TEST_APP` can point to the executable inside a packaged `.app` to test the package instead of the source checkout.

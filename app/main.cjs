@@ -30,12 +30,14 @@ app.setName('LaTeX Desk');
 let mainWindow;
 let activeBuild;
 let selectedWorkspace;
+let rememberedFile = null;
 let dirty = false;
 let permitExit = false;
 let pendingMemory = Promise.resolve();
 const memoryPath = () => path.join(app.getPath('userData'), 'workspace.json');
 
 function rememberWorkspace(workspace, file = null) {
+  rememberedFile = file;
   const data = JSON.stringify({ folder: workspace.root, file });
   pendingMemory = pendingMemory.then(async () => {
     const target = memoryPath();
@@ -94,7 +96,8 @@ function installMenu() {
       { type: 'separator' },
       { label: 'Compile PDF', accelerator: 'CommandOrControl+Enter', click: () => sendCommand('compile') },
       { type: 'separator' },
-      { role: 'close' },
+      { label: 'Close Tab', accelerator: 'CommandOrControl+W', click: () => sendCommand('close-tab') },
+      { role: 'close', label: 'Close Window', accelerator: 'CommandOrControl+Shift+W' },
     ] },
     { role: 'editMenu' },
     { role: 'windowMenu' },
@@ -142,6 +145,7 @@ handle('workspace:restore', async window => {
   } catch { return { notice: 'The last workspace folder is unavailable. Use Open Folder to choose a workspace.' }; }
   if (window !== mainWindow || selectedWorkspace) return {};
   selectedWorkspace = opened.workspace;
+  rememberedFile = typeof saved.file === 'string' ? saved.file : null;
   const result = { name: opened.name, entries: opened.entries };
   if (typeof saved.file === 'string') {
     try {
@@ -167,6 +171,13 @@ handle('workspace:read', async (_window, relative) => {
   await rememberWorkspace(workspace, relative);
   return document;
 });
+handle('workspace:select-source', async (_window, relative) => {
+  const workspace = workspaceOrThrow();
+  await workspace.reveal(relative);
+  await rememberWorkspace(workspace, relative);
+  return {};
+});
+handle('workspace:read-pdf', async (_window, relative) => ({ pdf: new Uint8Array(await workspaceOrThrow().readPdf(relative)) }));
 handle('workspace:new-file', async (_window, parent, name, source) => {
   const workspace = workspaceOrThrow();
   const entry = await workspace.createFile(parent, name, source);
@@ -175,15 +186,31 @@ handle('workspace:new-file', async (_window, parent, name, source) => {
 });
 handle('workspace:new-folder', async (_window, parent, name) => workspaceOrThrow().createFolder(parent, name));
 handle('workspace:save', async (_window, relative, source, revision) => workspaceOrThrow().save(relative, source, revision));
-handle('workspace:rename', async (_window, relative, name) => {
+handle('workspace:rename', async (_window, relative, name, kind) => {
   const workspace = workspaceOrThrow();
-  const entry = await workspace.renameFile(relative, name);
-  await rememberWorkspace(workspace, entry.path);
+  const entry = await workspace.renameItem(relative, name, kind);
+  if (rememberedFile === relative || rememberedFile?.startsWith(`${relative}/`)) {
+    await rememberWorkspace(workspace, entry.path + rememberedFile.slice(relative.length));
+  }
   return entry;
 });
-handle('workspace:reveal', async (_window, relative) => {
-  shell.showItemInFolder(await workspaceOrThrow().reveal(relative));
+handle('workspace:reveal', async (_window, relative, folder) => {
+  const workspace = workspaceOrThrow();
+  const target = folder === true ? await workspace.revealFolder(relative) : await workspace.reveal(relative, true);
+  shell.showItemInFolder(target);
   return {};
+});
+handle('workspace:item-menu', (window, kind) => {
+  if (!['root', 'folder', 'tex', 'pdf'].includes(kind)) throw new Error('Unsupported file menu.');
+  workspaceOrThrow();
+  return new Promise(resolve => {
+    const item = (label, action) => ({ label, click: () => resolve({ action }) });
+    const targetIsFolder = kind === 'root' || kind === 'folder';
+    const template = targetIsFolder ? [item('New File…', 'new-file'), item('New Folder…', 'new-folder')] : [item('Open', 'open')];
+    if (kind !== 'root') template.push(item('Rename…', 'rename'));
+    template.push({ type: 'separator' }, item('Reveal in Finder', 'reveal'));
+    Menu.buildFromTemplate(template).popup({ window, callback: () => resolve({}) });
+  });
 });
 handle('workspace:save-as', async (window, source, relative, revision) => {
   const choice = await dialog.showSaveDialog(window, {
@@ -201,9 +228,9 @@ handle('workspace:save-as', async (window, source, relative, revision) => {
   await rememberWorkspace(workspace, entry.path);
   return { ...entry, workspaceName: opened?.name };
 });
-handle('document:leave-choice', async window => {
+handle('document:leave-choice', async (window, name) => {
   const choice = await dialog.showMessageBox(window, {
-    type: 'warning', message: 'Save changes to this document?', detail: 'Unsaved changes will be lost if you discard them.',
+    type: 'warning', message: `Save changes to ${typeof name === 'string' ? name.slice(0, 300) : 'this document'}?`, detail: 'Unsaved changes will be lost if you discard them.',
     buttons: ['Save', 'Discard', 'Cancel'], defaultId: 0, cancelId: 2, noLink: true,
   });
   return { action: ['save', 'discard', 'cancel'][choice.response] ?? 'cancel' };
@@ -215,12 +242,18 @@ handle('document:allow-exit', (window, command) => {
   return {};
 });
 
-handle('latex:compile', async (_window, source) => {
+handle('latex:compile', async (_window, relative, source) => {
+  if (!relative) return { error: 'Save the LaTeX document before compiling.' };
   if (activeBuild) return { error: 'A PDF build is already running.' };
+  const workspace = workspaceOrThrow();
   const controller = new AbortController();
   activeBuild = controller;
   try {
-    return { pdf: new Uint8Array(await compileLatex(source, { signal: controller.signal })) };
+    await workspace.reveal(relative);
+    const pdf = await compileLatex(source, { signal: controller.signal });
+    controller.signal.throwIfAborted();
+    const output = await workspace.publishPdf(relative, pdf);
+    return { output };
   } catch (error) {
     return { error: error.message };
   } finally {

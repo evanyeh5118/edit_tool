@@ -4,7 +4,8 @@ const STARTER = String.raw`\documentclass{article}
 \begin{document}
 \section*{Hello, LaTeX}
 
-Edit this document, then choose \textbf{Compile PDF}.
+Save this document and choose \textbf{Compile PDF}.
+Then open the generated PDF from the Files sidebar.
 
 \[
   \int_0^1 x^2\,dx = \frac{1}{3}
@@ -15,211 +16,24 @@ Edit this document, then choose \textbf{Compile PDF}.
 
 const get = id => document.getElementById(id);
 const source = get('source');
-const compile = get('compile');
-const workspace = get('workspace');
-const divider = get('preview-divider');
-const pdfPanel = get('pdf-panel');
-const togglePreview = get('toggle-preview');
-const minPreview = 220;
-const minEditor = 300;
-let preferredWidth = 390;
-let dragging = false;
-let preview;
-let previewTask;
-let page = 1;
-let rendering;
-let renderGeneration = 0;
-let busy = false;
-let buildingDocument;
-const scratch = Symbol('scratch');
-const previews = new Map();
-const maxPreviewBytes = 32 * 1024 * 1024;
-const clock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit', second: '2-digit' });
-let lastMessage = 'Ready';
-let openedFolder = false;
-let activeFile;
-let activeRevision;
+const api = window.latexDesk;
+let folderName;
+let folderEpoch = 0;
 let activeFolder = '';
-let lastDirty = false;
-const expanded = new Set();
-let documentGeneration = 0;
 let switching = false;
-source.value = STARTER;
-let baseline = source.value;
-
-function previewKey() {
-  return activeFile ?? (openedFolder ? undefined : scratch);
-}
-
-function rememberPreview(key, record) {
-  if (key === undefined) return;
-  previews.delete(key);
-  previews.set(key, record);
-  let bytes = [...previews.values()].reduce((total, item) => total + (item.good?.pdf.byteLength ?? 0), 0);
-  while (previews.size > 8 || bytes > maxPreviewBytes) {
-    const oldest = previews.keys().next().value;
-    bytes -= previews.get(oldest).good?.pdf.byteLength ?? 0;
-    previews.delete(oldest);
-  }
-}
-
-function status(message = lastMessage) {
-  lastMessage = message;
-  const key = previewKey();
-  const record = previews.get(key);
-  const good = record?.good;
-  const stale = good && (record.error || good.input !== source.value);
-  const target = activeFile ?? (openedFolder ? 'No file selected' : 'main.tex (scratch)');
-  get('preview-target').textContent = target;
-  get('preview-target').title = target;
-  const build = get('preview-build');
-  const pending = buildingDocument === documentGeneration;
-  const [state, label] = key === undefined ? ['idle', 'Select a LaTeX file']
-    : pending ? ['building', preview ? 'Compiling… · showing previous PDF' : 'Compiling…']
-      : record?.error ? (good ? ['stale', 'Stale · build failed'] : ['failed', 'Build failed'])
-        : good ? (stale ? ['stale', 'Stale · source changed'] : preview ? ['current', 'Up to date'] : ['building', 'Restoring preview…'])
-          : ['idle', 'Not compiled'];
-  build.dataset.state = state;
-  build.textContent = label;
-  const time = get('preview-built-at');
-  time.hidden = !good;
-  if (good) {
-    time.dateTime = good.finishedAt.toISOString();
-    time.title = `Last successful build: ${good.finishedAt.toLocaleString()}`;
-    time.textContent = clock.format(good.finishedAt);
-  }
-  get('status').textContent = `${message}${preview && stale ? ' · Showing last successful PDF' : ''}`;
-}
-
-function previewLimit() {
-  const sidebar = workspace.querySelector('.files').offsetWidth;
-  return Math.max(minPreview, workspace.clientWidth - sidebar - divider.offsetWidth - minEditor);
-}
-
-function setPreviewWidth(width, remember = false) {
-  const max = previewLimit();
-  const value = Math.max(minPreview, Math.min(Math.round(width), max));
-  if (remember) preferredWidth = value;
-  workspace.style.setProperty('--preview-width', `${value}px`);
-  divider.setAttribute('aria-valuemax', String(max));
-  divider.setAttribute('aria-valuenow', String(value));
-  divider.setAttribute('aria-valuetext', `${value} pixels`);
-}
-
-function resizePreview() {
-  if (!pdfPanel.hidden) setPreviewWidth(preferredWidth);
-}
-
-new ResizeObserver(resizePreview).observe(workspace);
-togglePreview.addEventListener('click', () => {
-  const visible = pdfPanel.hidden;
-  pdfPanel.hidden = divider.hidden = !visible;
-  workspace.classList.toggle('preview-hidden', !visible);
-  togglePreview.textContent = visible ? 'Hide PDF' : 'Show PDF';
-  togglePreview.setAttribute('aria-expanded', String(visible));
-  resizePreview();
-});
-
-divider.addEventListener('pointerdown', event => {
-  if (event.button !== 0) return;
-  divider.setPointerCapture(event.pointerId);
-  dragging = true;
-  workspace.classList.add('resizing');
-});
-divider.addEventListener('pointermove', event => {
-  if (!dragging || !divider.hasPointerCapture(event.pointerId)) return;
-  setPreviewWidth(workspace.getBoundingClientRect().right - event.clientX - divider.offsetWidth / 2, true);
-});
-divider.addEventListener('lostpointercapture', () => {
-  dragging = false;
-  workspace.classList.remove('resizing');
-});
-divider.addEventListener('keydown', event => {
-  const width = Number(divider.getAttribute('aria-valuenow'));
-  const next = { ArrowLeft: width + 24, ArrowRight: width - 24, Home: minPreview, End: previewLimit() }[event.key];
-  if (next === undefined) return;
-  event.preventDefault();
-  setPreviewWidth(next, true);
-});
-function updateControls() {
-  get('open-folder').disabled = switching;
-  get('workspace-name').disabled = !openedFolder || switching;
-  get('file-actions').hidden = !openedFolder;
-  get('new-file').disabled = get('new-folder').disabled = switching;
-  source.readOnly = switching;
-  source.disabled = openedFolder && !activeFile;
-  compile.disabled = busy || switching || source.disabled;
-  get('save').disabled = switching || source.disabled;
-  const dirty = source.value !== baseline;
-  get('source-state').textContent = dirty ? 'Modified · not saved' : activeFile ? 'On disk' : openedFolder ? '' : 'Scratch · not saved';
-  if (dirty !== lastDirty) {
-    lastDirty = dirty;
-    window.latexDesk.setDirty(dirty);
-  }
-}
-
-source.addEventListener('input', () => {
-  updateControls();
-  status(buildingDocument === documentGeneration ? 'Compiling…' : 'Source edited');
-});
-
-function parentOf(file) {
-  return file.includes('/') ? file.slice(0, file.lastIndexOf('/')) : '';
-}
-
-function selectFolder(folder) {
-  activeFolder = folder;
-  get('creation-folder').textContent = `Create in: ${folder || 'workspace root'}`;
-}
-
-function useEntry(entry) {
-  activeFile = entry?.path;
-  get('source-name').textContent = entry?.name ?? 'No file selected';
-  get('source-name').title = entry?.path ?? '';
-  get('file-tree').querySelector('[aria-current]')?.removeAttribute('aria-current');
-  if (activeFile) {
-    selectFolder(parentOf(activeFile));
-    for (const button of get('file-tree').querySelectorAll('[data-file]')) {
-      if (button.dataset.file === activeFile) button.setAttribute('aria-current', 'true');
-    }
-  }
-}
-
-function replaceDocument(entry, text = '', revision) {
-  useEntry(entry);
-  activeRevision = revision;
-  source.value = text;
-  baseline = source.value;
-  source.placeholder = entry ? '' : 'Select a .tex file in the Files sidebar.';
-  selectPreview(entry ? `Opened ${entry.path}` : 'Select a LaTeX file');
-}
-
-function showCompileError(error) {
-  get('errors').hidden = !error;
-  get('errors').open = !!error;
-  get('log').textContent = error ?? '';
-}
-
-function selectPreview(message) {
-  const generation = ++documentGeneration;
-  ++renderGeneration;
-  rendering?.cancel();
-  const old = previewTask;
-  preview = previewTask = undefined;
-  const key = previewKey();
-  const record = previews.get(key);
-  get('pdf-empty').textContent = key === undefined ? 'Select a .tex file to get started.' : 'Compile this file to preview it here.';
-  get('pdf-empty').hidden = false;
-  get('page-controls').hidden = true;
-  get('pdf-page').replaceChildren();
-  void old?.destroy().catch(() => {});
-  showCompileError(record?.error);
-  status(message);
-  if (record?.good) {
-    rememberPreview(key, record);
-    void restorePreview(record.good, generation);
-  }
-}
+let menuOpen = false;
+let lastDirty = false;
+let busy = false;
+let build;
+let tabs = [];
+let active;
+let serial = 0;
+const expanded = new Set();
+const dirty = tab => tab.kind === 'tex' && tab.buffer !== tab.baseline;
+const parentOf = file => file.slice(0, Math.max(0, file.lastIndexOf('/')));
+const tabLabel = tab => tab.path || `${tab.name} (scratch)`;
+const status = message => { get('status').textContent = message; };
+const show = (id, yes) => { get(id).hidden = !yes; };
 
 async function checked(result) {
   const reply = await result;
@@ -227,18 +41,182 @@ async function checked(result) {
   return reply;
 }
 
-async function transact(action, leaving = false) {
+function controls() {
+  get('open-folder').disabled = switching;
+  get('workspace-name').disabled = !folderName || switching;
+  show('file-actions', !!folderName);
+  source.readOnly = switching;
+  source.disabled = active?.kind !== 'tex';
+  get('save').disabled = switching || source.disabled;
+  get('compile').disabled = busy || switching || source.disabled;
+  const anyDirty = tabs.some(dirty);
+  if (anyDirty !== lastDirty) {
+    lastDirty = anyDirty;
+    api.setDirty(anyDirty);
+  }
+}
+
+function sourceState() {
+  if (active?.kind !== 'tex') return;
+  get('source-state').textContent = dirty(active) ? 'Modified · not saved' : active.path ? 'On disk' : 'Scratch · not saved';
+  show('errors', !!active.error);
+  get('errors').open = !!active.error;
+  get('log').textContent = active.error ?? '';
+}
+
+function selectFolder(path) {
+  activeFolder = path;
+  get('creation-folder').textContent = `Create in: ${path || 'workspace root'}`;
+}
+
+function markSelectedFile() {
+  for (const button of get('file-tree').querySelectorAll('[data-file]')) {
+    if (button.dataset.file === active?.path) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+}
+
+function updateTabLabel(tab) {
+  const label = get(`tab-${tab.id}`);
+  const indicator = get(`dirty-${tab.id}`);
+  if (!label || !indicator) return;
+  indicator.hidden = !dirty(tab);
+  label.setAttribute('aria-label', `${tab.name}${dirty(tab) ? ' (modified)' : ''}`);
+}
+
+function drawTabs() {
+  const bar = get('tabs');
+  const previous = bar.scrollLeft;
+  bar.replaceChildren();
+  for (const [index, tab] of tabs.entries()) {
+    const item = document.createElement('div');
+    item.className = 'document-tab';
+    const button = document.createElement('button');
+    button.id = `tab-${tab.id}`;
+    button.className = 'tab-title';
+    button.setAttribute('role', 'tab');
+    button.setAttribute('aria-selected', String(active === tab));
+    button.setAttribute('aria-controls', tab.kind === 'pdf' ? 'pdf-panel' : 'source-panel');
+    button.tabIndex = tab === active ? 0 : -1;
+    button.title = tabLabel(tab);
+    button.append(tab.name);
+    const indicator = document.createElement('span');
+    indicator.id = `dirty-${tab.id}`;
+    indicator.className = 'dirty-dot';
+    indicator.setAttribute('aria-hidden', 'true');
+    indicator.textContent = ' ●';
+    button.append(indicator);
+    button.addEventListener('click', () => void transact(() => activate(tab, true)));
+    button.addEventListener('keydown', event => {
+      const target = { ArrowRight: tabs[(index + 1) % tabs.length], ArrowLeft: tabs[(index + tabs.length - 1) % tabs.length], Home: tabs[0], End: tabs.at(-1) }[event.key];
+      if (!target) return;
+      event.preventDefault();
+      void transact(async () => { await activate(target, true); get(`tab-${target.id}`)?.focus(); });
+    });
+    const close = document.createElement('button');
+    close.className = 'tab-close';
+    close.setAttribute('aria-label', `Close ${tab.name}`);
+    close.textContent = '×';
+    close.addEventListener('click', () => closeTab(tab));
+    item.append(button, close);
+    bar.append(item);
+    updateTabLabel(tab);
+  }
+  bar.scrollLeft = previous;
+  get(`tab-${active?.id}`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+
+function showActive() {
+  disposePdf();
+  drawTabs();
+  markSelectedFile();
+  show('source-panel', active?.kind === 'tex');
+  show('pdf-panel', active?.kind === 'pdf');
+  show('empty-panel', !active);
+  if (active?.kind === 'tex') {
+    const tab = active;
+    source.value = tab.buffer;
+    source.setSelectionRange(tab.start ?? 0, tab.end ?? 0);
+    source.scrollTop = tab.scroll ?? 0;
+    get('source-name').textContent = tab.name;
+    get('source-name').title = tabLabel(tab);
+    get('source-panel').setAttribute('aria-labelledby', `tab-${tab.id}`);
+    sourceState();
+  } else if (active?.kind === 'pdf') {
+    get('pdf-title').textContent = active.path;
+    get('pdf-title').title = active.path;
+    get('pdf-panel').setAttribute('aria-labelledby', `tab-${active.id}`);
+    void loadPdf(active);
+  }
+  controls();
+}
+
+function stashCursor() {
+  if (active?.kind !== 'tex') return;
+  active.start = source.selectionStart;
+  active.end = source.selectionEnd;
+  active.scroll = source.scrollTop;
+}
+
+async function activate(tab, remember = false) {
+  if (active === tab) return;
+  stashCursor();
+  active = tab;
+  if (tab?.path) selectFolder(parentOf(tab.path));
+  showActive();
+  status(tab ? (build?.tab === tab ? `Compiling ${tabLabel(tab)}…` : `Opened ${tabLabel(tab)}`) : 'Choose a file');
+  if (remember && tab?.path && tab.kind === 'tex') await checked(api.selectSource(tab.path));
+}
+
+function textTab({ path, name, source: text, revision }) {
+  // Match textarea line-ending normalization so loading a file never marks it dirty.
+  const buffer = text.replace(/\r\n?/g, '\n');
+  return { id: ++serial, kind: 'tex', path, name, buffer, baseline: buffer, revision };
+}
+
+async function openEntry(entry) {
+  const open = tabs.find(tab => tab.path === entry.path);
+  if (open) { await activate(open, true); return; }
+  const tab = entry.kind === 'pdf' ? { ...entry, id: ++serial, page: 1 } : textTab({ ...entry, ...await checked(api.readSource(entry.path)) });
+  tabs.push(tab);
+  await activate(tab);
+}
+
+source.addEventListener('input', () => {
+  if (active?.kind !== 'tex') return;
+  active.buffer = source.value;
+  updateTabLabel(active);
+  sourceState();
+  controls();
+  status(build?.tab === active ? `Compiling ${tabLabel(active)}…` : 'Source edited');
+});
+
+async function transact(action) {
   if (switching) return;
   switching = true;
-  updateControls();
-  try {
-    if (leaving && source.value !== baseline) {
-      const { action: choice } = await checked(window.latexDesk.confirmLeave());
-      if (choice === 'cancel' || (choice === 'save' && !(await saveCurrent()))) return;
-    }
-    await action();
-  } catch (error) { status(error.message); }
-  finally { switching = false; updateControls(); }
+  controls();
+  try { await action(); }
+  catch (error) { status(error.message); }
+  finally { switching = false; controls(); }
+}
+
+async function allowLeaving(leaving) {
+  for (const tab of leaving.filter(dirty)) {
+    const { action } = await checked(api.confirmLeave(tabLabel(tab)));
+    if (action === 'cancel' || (action === 'save' && !(await saveTab(tab)))) return false;
+  }
+  return true;
+}
+
+function closeTab(tab = active) {
+  if (!tab) return;
+  void transact(async () => {
+    if (!(await allowLeaving([tab]))) return;
+    const index = tabs.indexOf(tab);
+    tabs.splice(index, 1);
+    if (active === tab) await activate(tabs[index] ?? tabs[index - 1], true);
+    else { drawTabs(); controls(); }
+  });
 }
 
 function notice(message) {
@@ -250,7 +228,7 @@ function notice(message) {
 
 function populateTree(container, entries) {
   container.replaceChildren();
-  if (!entries.length) container.append(notice('No visible .tex files or folders.'));
+  if (!entries.length) container.append(notice('No visible .tex files, .pdf files, or folders.'));
   for (const entry of entries) {
     if (entry.kind === 'folder') {
       const folder = document.createElement('details');
@@ -258,21 +236,22 @@ function populateTree(container, entries) {
       const summary = document.createElement('summary');
       summary.textContent = entry.name;
       summary.addEventListener('click', () => selectFolder(entry.path));
+      attachItemMenu(summary, entry);
       const children = document.createElement('div');
       children.className = 'tree-children';
       folder.append(summary, children);
       container.append(folder);
-      let loaded = false;
       let loading = false;
+      let loaded = false;
       folder.addEventListener('toggle', async () => {
         if (!folder.isConnected) return;
-        if (folder.open) expanded.add(entry.path);
-        else { expanded.delete(entry.path); return; }
+        if (!folder.open) { expanded.delete(entry.path); return; }
+        expanded.add(entry.path);
         if (loaded || loading) return;
         loading = true;
         children.replaceChildren(notice('Loading…'));
         try {
-          const result = await checked(window.latexDesk.listFolder(entry.path));
+          const result = await checked(api.listFolder(entry.path));
           if (!folder.isConnected) return;
           populateTree(children, result.entries);
           loaded = true;
@@ -286,76 +265,70 @@ function populateTree(container, entries) {
       button.textContent = entry.name;
       button.title = entry.path;
       button.dataset.file = entry.path;
-      if (entry.path === activeFile) button.setAttribute('aria-current', 'true');
-      button.addEventListener('click', () => {
-        if (entry.path === activeFile) return;
-        void transact(async () => {
-          const result = await checked(window.latexDesk.readSource(entry.path));
-          replaceDocument(entry, result.source, result.revision);
-        }, true);
-      });
+      if (entry.path === active?.path) button.setAttribute('aria-current', 'true');
+      button.addEventListener('click', () => void transact(() => openEntry(entry)));
+      attachItemMenu(button, entry);
       container.append(button);
     }
   }
 }
 
 function setWorkspace(name) {
-  openedFolder = true;
+  ++folderEpoch;
+  folderName = name;
   expanded.clear();
-  previews.clear();
   selectFolder('');
   get('workspace-name').textContent = name;
 }
 
-function showWorkspace(result) {
+async function showWorkspace(result) {
   if (result.entries) {
     setWorkspace(result.name);
     const file = result.file;
-    if (file) {
-      for (let parent = parentOf(file.path); parent; parent = parentOf(parent)) expanded.add(parent);
-    }
-    replaceDocument(file, file?.source, file?.revision);
+    tabs = file ? [textTab(file)] : [];
+    for (let parent = file && parentOf(file.path); parent; parent = parentOf(parent)) expanded.add(parent);
+    await activate(tabs[0]);
     populateTree(get('file-tree'), result.entries);
   }
   if (result.notice) status(result.notice);
 }
 
-function openFolder() {
-  void transact(async () => showWorkspace(await checked(window.latexDesk.openFolder())), true);
-}
-
-async function refreshTree() {
+async function refreshTree(epoch = folderEpoch) {
+  if (!folderName || epoch !== folderEpoch) return;
   try {
-    const { entries } = await checked(window.latexDesk.listFolder(''));
-    populateTree(get('file-tree'), entries);
-    return true;
+    const { entries } = await checked(api.listFolder(''));
+    if (epoch === folderEpoch) populateTree(get('file-tree'), entries);
   } catch (error) {
-    status(`The file action succeeded, but the Files list could not be refreshed: ${error.message}`);
-    return false;
+    if (epoch === folderEpoch) status(`Could not refresh the Files list: ${error.message}`);
   }
 }
 
-async function saveCurrent(copy = false) {
-  if (source.disabled) return false;
-  if (!copy && activeFile) {
-    if (source.value !== baseline) {
-      const result = await checked(window.latexDesk.save(activeFile, source.value, activeRevision));
-      activeRevision = result.revision;
-      baseline = source.value;
+async function saveTab(tab, copy = false) {
+  if (tab?.kind !== 'tex') return false;
+  if (tab.path && !copy) {
+    if (dirty(tab)) {
+      const result = await checked(api.save(tab.path, tab.buffer, tab.revision));
+      tab.revision = result.revision;
     }
-    status(`Saved ${activeFile}`);
-    return true;
+  } else {
+    const entry = await checked(api.saveAs(tab.buffer, tab.path, tab.revision));
+    if (!entry.path) return false;
+    if (entry.workspaceName) setWorkspace(entry.workspaceName);
+    Object.assign(tab, { path: entry.path, name: entry.name, revision: entry.revision });
+    if (tab === active) {
+      selectFolder(parentOf(tab.path));
+      get('source-name').textContent = tab.name;
+      get('source-name').title = tab.path;
+    }
+    for (let parent = parentOf(entry.path); parent; parent = parentOf(parent)) expanded.add(parent);
+    await refreshTree();
+    drawTabs();
   }
-  const entry = await checked(window.latexDesk.saveAs(source.value, activeFile, activeRevision));
-  if (!entry.path) return false;
-  const changedFile = entry.path !== activeFile || !!entry.workspaceName;
-  if (entry.workspaceName) setWorkspace(entry.workspaceName);
-  useEntry(entry);
-  activeRevision = entry.revision;
-  baseline = source.value;
-  if (changedFile) selectPreview(`Saved ${entry.path}`);
-  for (let parent = parentOf(entry.path); parent; parent = parentOf(parent)) expanded.add(parent);
-  if (await refreshTree()) status(`Saved ${entry.path}`);
+  tab.baseline = tab.buffer;
+  updateTabLabel(tab);
+  sourceState();
+  controls();
+  status(`Saved ${tab.path}`);
   return true;
 }
 
@@ -372,168 +345,224 @@ function askName(title, initial = '') {
   });
 }
 
-function newEntry(folder) {
-  if (!openedFolder) { status('Open a workspace folder first.'); return; }
+function newEntry(folder, parent = activeFolder) {
+  if (!folderName) { status('Open a workspace folder first.'); return; }
   void transact(async () => {
-    const parent = activeFolder;
     const name = await askName(folder ? 'New Folder' : 'New LaTeX File');
     if (!name) return;
-    const entry = await checked(folder ? window.latexDesk.newFolder(parent, name) : window.latexDesk.newFile(parent, name, STARTER));
+    const entry = await checked(folder ? api.newFolder(parent, name) : api.newFile(parent, name, STARTER));
     for (let current = parent; current; current = parentOf(current)) expanded.add(current);
     if (folder) selectFolder(entry.path);
-    else replaceDocument(entry, STARTER, entry.revision);
-    if (await refreshTree()) status(`Created ${entry.path}`);
-  }, !folder);
-}
-
-function renameFile() {
-  if (!activeFile) { status('Select a LaTeX file to rename.'); return; }
-  void transact(async () => {
-    const name = await askName('Rename LaTeX File', get('source-name').textContent);
-    if (!name) return;
-    const entry = await checked(window.latexDesk.rename(activeFile, name));
-    const record = previews.get(activeFile);
-    previews.delete(activeFile);
-    if (record) rememberPreview(entry.path, record);
-    useEntry(entry);
-    status();
-    if (await refreshTree()) status(`Renamed to ${entry.path}`);
+    else {
+      const tab = textTab({ ...entry, source: STARTER });
+      tabs.push(tab);
+      await activate(tab);
+    }
+    await refreshTree();
+    status(`Created ${entry.path}`);
   });
 }
 
-const commands = {
-  'open-folder': openFolder,
-  'new-file': () => newEntry(false),
-  'new-folder': () => newEntry(true),
-  save: () => void transact(() => saveCurrent()),
-  'save-as': () => void transact(() => saveCurrent(true)),
-  rename: renameFile,
-  reveal: () => activeFile ? void transact(() => checked(window.latexDesk.reveal(activeFile))) : status('Select a LaTeX file to reveal.'),
-  close: () => void transact(() => checked(window.latexDesk.allowExit('close')), true),
-  quit: () => void transact(() => checked(window.latexDesk.allowExit('quit')), true),
-  compile: () => void compileDocument(),
-};
-for (const id of ['open-folder', 'new-file', 'new-folder', 'save', 'compile']) get(id).addEventListener('click', commands[id]);
-get('workspace-name').addEventListener('click', () => selectFolder(''));
-window.latexDesk.onCommand(command => commands[command]?.());
-updateControls();
-status();
-void transact(async () => showWorkspace(await checked(window.latexDesk.restoreWorkspace())));
-
-async function paintPage(pdf, number, accept = () => true, onRender = () => {}) {
-  const pdfPage = await pdf.getPage(number);
-  if (!accept()) return;
-  const natural = pdfPage.getViewport({ scale: 1 });
-  const viewport = pdfPage.getViewport({ scale: Math.min(1.75, 1600 / Math.max(natural.width, natural.height)) });
-  const canvas = document.createElement('canvas');
-  canvas.width = Math.ceil(viewport.width);
-  canvas.height = Math.ceil(viewport.height);
-  canvas.setAttribute('role', 'img');
-  canvas.setAttribute('aria-label', `PDF page ${number}`);
-  const task = pdfPage.render({ canvas, viewport });
-  onRender(task);
-  await task.promise;
-  return canvas;
+function renameItem(target = active) {
+  if (!target?.path) { status('Select a saved file or subfolder to rename.'); return; }
+  const old = target.path;
+  const folder = target.kind === 'folder';
+  const affects = file => file === old || (folder && file?.startsWith(`${old}/`));
+  if (build?.epoch === folderEpoch && (affects(build.path) || affects(build.path.replace(/\.tex$/i, '.pdf')))) {
+    status('Wait until the current build finishes before renaming this item.');
+    return;
+  }
+  void transact(async () => {
+    const name = await askName(folder ? 'Rename Folder' : 'Rename File', target.name);
+    if (!name) return;
+    const entry = await checked(api.rename(old, name, target.kind));
+    const remap = file => affects(file) ? entry.path + file.slice(old.length) : file;
+    const previous = [...expanded];
+    expanded.clear();
+    for (const path of previous) expanded.add(remap(path));
+    selectFolder(remap(activeFolder));
+    const activeChanged = affects(active?.path);
+    for (const tab of tabs) {
+      if (tab.path === old) tab.name = entry.name;
+      tab.path = remap(tab.path);
+    }
+    if (activeChanged && active.kind === 'tex') {
+      get('source-name').textContent = active.name;
+      get('source-name').title = active.path;
+    } else if (activeChanged && active.kind === 'pdf') {
+      get('pdf-title').textContent = get('pdf-title').title = active.path;
+      void loadPdf(active);
+    }
+    await refreshTree();
+    drawTabs();
+    status(`Renamed to ${entry.path}`);
+  });
 }
 
-function showCanvas(canvas) {
-  get('page-count').textContent = `${page} / ${preview.numPages}`;
-  get('previous').disabled = page === 1;
-  get('next').disabled = page === preview.numPages;
-  get('pdf-page').replaceChildren(canvas);
-  get('pdf-scroll').scrollTop = 0;
+function revealItem(target = active) {
+  if (!target?.path && target?.kind !== 'root') { status('Select a saved file or folder to reveal.'); return; }
+  void transact(() => checked(api.reveal(target.path, target.kind === 'root' || target.kind === 'folder')));
 }
 
-async function showPage() {
-  if (!preview) return;
-  const generation = ++renderGeneration;
-  rendering?.cancel();
-  const current = () => generation === renderGeneration;
+function attachItemMenu(node, entry) {
+  const openMenu = async event => {
+    if (!folderName) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (switching || menuOpen) return;
+    const epoch = folderEpoch;
+    menuOpen = true;
+    try {
+      const { action } = await checked(api.itemMenu(entry.kind));
+      if (epoch !== folderEpoch || switching) return;
+      if (action === 'new-file') newEntry(false, entry.path);
+      if (action === 'new-folder') newEntry(true, entry.path);
+      if (action === 'open') void transact(() => openEntry(entry));
+      if (action === 'rename') renameItem(entry);
+      if (action === 'reveal') revealItem(entry);
+    } catch (error) { status(error.message); }
+    finally { menuOpen = false; }
+  };
+  node.addEventListener('contextmenu', openMenu);
+  node.addEventListener('keydown', event => {
+    if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) void openMenu(event);
+  });
+}
+
+let pdfGeneration = 0;
+let pdfTask;
+let pdfDocument;
+let pageRender;
+let pageGeneration = 0;
+
+function disposePdf() {
+  ++pdfGeneration;
+  ++pageGeneration;
+  pageRender?.cancel();
+  pageRender = undefined;
+  void pdfTask?.destroy().catch(() => {});
+  pdfTask = pdfDocument = undefined;
+  get('pdf-page').replaceChildren();
+  show('page-controls', false);
+}
+
+function pdfMessage(text) {
+  get('pdf-message').textContent = text;
+  show('pdf-message', !!text);
+}
+
+async function loadPdf(tab) {
+  disposePdf();
+  const generation = pdfGeneration;
+  pdfMessage('Loading PDF…');
   try {
-    const canvas = await paintPage(preview, page, current, task => { rendering = task; });
-    if (current()) showCanvas(canvas);
+    const { pdf } = await checked(api.readPdf(tab.path));
+    const pdfjs = await import('/pdf.mjs');
+    if (generation !== pdfGeneration || active !== tab) return;
+    pdfjs.GlobalWorkerOptions.workerSrc = new URL('/pdf.worker.mjs', location.href).href;
+    const task = pdfjs.getDocument({ data: pdf, enableXfa: false, useWasm: false, stopAtErrors: true });
+    pdfTask = task;
+    const document = await task.promise;
+    if (generation !== pdfGeneration || active !== tab) return;
+    pdfDocument = document;
+    tab.page = Math.min(document.numPages, tab.page);
+    await drawPdfPage(tab);
   } catch (error) {
-    if (current()) status(`Could not render page: ${error.message}`);
+    if (generation === pdfGeneration) {
+      disposePdf();
+      pdfMessage(error.message);
+    }
   }
 }
 
-async function loadPreview(bytes, current) {
-  const pdfjs = await import('/pdf.mjs');
-  if (!current()) return;
-  pdfjs.GlobalWorkerOptions.workerSrc = new URL('/pdf.worker.mjs', location.href).href;
-  // PDF.js takes ownership of its input buffer; keep the cached bytes reusable.
-  const task = pdfjs.getDocument({ data: bytes.slice(), enableXfa: false, useWasm: false, stopAtErrors: true });
+async function drawPdfPage(tab) {
+  const generation = ++pageGeneration;
+  pageRender?.cancel();
   try {
-    const pdf = await task.promise;
-    const canvas = current() && await paintPage(pdf, 1, current);
-    if (canvas && current()) return { task, pdf, canvas };
+    const number = tab.page;
+    const page = await pdfDocument.getPage(number);
+    if (generation !== pageGeneration) return;
+    const natural = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: Math.min(1.75, 1600 / Math.max(natural.width, natural.height)) });
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+    canvas.setAttribute('role', 'img');
+    canvas.setAttribute('aria-label', `PDF page ${number}`);
+    pageRender = page.render({ canvas, viewport });
+    await pageRender.promise;
+    if (generation !== pageGeneration) return;
+    get('pdf-page').replaceChildren(canvas);
+    get('pdf-scroll').scrollTop = 0;
+    get('page-count').textContent = `${number} / ${pdfDocument.numPages}`;
+    get('previous').disabled = number === 1;
+    get('next').disabled = number === pdfDocument.numPages;
+    show('page-controls', true);
+    pdfMessage('');
   } catch (error) {
-    await task.destroy().catch(() => {});
-    throw error;
-  }
-  await task.destroy().catch(() => {});
-}
-
-function installPreview({ task, pdf, canvas }) {
-  ++renderGeneration;
-  rendering?.cancel();
-  const previous = previewTask;
-  previewTask = task;
-  preview = pdf;
-  page = 1;
-  get('pdf-empty').hidden = true;
-  get('page-controls').hidden = false;
-  showCanvas(canvas);
-  void previous?.destroy().catch(() => {});
-}
-
-async function restorePreview(good, generation) {
-  const current = () => generation === documentGeneration && previews.get(previewKey())?.good === good;
-  try {
-    const result = await loadPreview(good.pdf, current);
-    if (!result) return;
-    if (!current()) { await result.task.destroy().catch(() => {}); return; }
-    installPreview(result);
-    status();
-  } catch (error) {
-    if (!current()) return;
-    previews.delete(previewKey());
-    status(`Could not restore the PDF preview: ${error.message}`);
+    if (generation === pageGeneration) pdfMessage(`Could not render page: ${error.message}`);
   }
 }
-
-get('previous').addEventListener('click', () => { if (preview && page > 1) { page--; void showPage(); } });
-get('next').addEventListener('click', () => { if (preview && page < preview.numPages) { page++; void showPage(); } });
 
 async function compileDocument() {
-  if (busy || switching || source.disabled) return;
-  const destination = documentGeneration;
-  const current = () => destination === documentGeneration;
-  const input = source.value;
+  if (busy || switching || active?.kind !== 'tex') return;
+  if (!active.path) { status('Save the LaTeX document before compiling.'); return; }
+  const tab = active;
+  const { path, buffer } = tab;
+  const epoch = folderEpoch;
   busy = true;
-  buildingDocument = destination;
-  updateControls();
-  showCompileError();
-  status('Compiling…');
+  build = { tab, path, epoch };
+  tab.error = undefined;
+  sourceState();
+  controls();
+  status(`Compiling ${path}…`);
   try {
-    const result = await checked(window.latexDesk.compile(input));
-    if (!current()) return;
-    const staged = await loadPreview(result.pdf, current);
-    if (!staged) return;
-    if (!current()) { await staged.task.destroy().catch(() => {}); return; }
-    rememberPreview(previewKey(), { good: { pdf: result.pdf, input, finishedAt: new Date() } });
-    installPreview(staged);
-    status('PDF compiled');
+    const { output } = await checked(api.compile(path, buffer));
+    if (epoch !== folderEpoch) return;
+    await refreshTree(epoch);
+    if (epoch !== folderEpoch) return;
+    status(`Compiled ${output}`);
+    if (active?.kind === 'pdf' && active.path === output) void loadPdf(active);
   } catch (error) {
-    if (!current()) return;
-    rememberPreview(previewKey(), { good: previews.get(previewKey())?.good, error: error.message });
-    showCompileError(error.message);
-    status('Compilation failed');
+    if (epoch !== folderEpoch) return;
+    if (tab.path === path && tabs.includes(tab)) {
+      tab.error = error.message;
+      if (active === tab) sourceState();
+    }
+    status(`Compilation failed for ${path}. Existing PDF unchanged.`);
   } finally {
     busy = false;
-    buildingDocument = undefined;
-    updateControls();
-    status();
+    build = undefined;
+    controls();
   }
 }
 
+const exit = command => void transact(async () => {
+  if (await allowLeaving([...tabs])) await checked(api.allowExit(command));
+});
+const commands = {
+  'open-folder': () => void transact(async () => {
+    if (await allowLeaving([...tabs])) await showWorkspace(await checked(api.openFolder()));
+  }),
+  'new-file': () => newEntry(false),
+  'new-folder': () => newEntry(true),
+  save: () => void transact(() => saveTab(active)),
+  'save-as': () => void transact(() => saveTab(active, true)),
+  rename: () => renameItem(),
+  reveal: () => revealItem(),
+  'close-tab': () => closeTab(),
+  close: () => exit('close'),
+  quit: () => exit('quit'),
+  compile: () => void compileDocument(),
+};
+for (const id of ['open-folder', 'save', 'compile']) get(id).addEventListener('click', commands[id]);
+get('workspace-name').addEventListener('click', () => selectFolder(''));
+attachItemMenu(document.querySelector('.files'), { kind: 'root', path: '' });
+get('refresh-pdf').addEventListener('click', () => { if (active?.kind === 'pdf') void loadPdf(active); });
+get('previous').addEventListener('click', () => { if (pdfDocument && active.page > 1) { active.page--; void drawPdfPage(active); } });
+get('next').addEventListener('click', () => { if (pdfDocument && active.page < pdfDocument.numPages) { active.page++; void drawPdfPage(active); } });
+api.onCommand(command => commands[command]?.());
+tabs = [textTab({ name: 'main.tex', source: STARTER })];
+active = tabs[0];
+showActive();
+void transact(async () => showWorkspace(await checked(api.restoreWorkspace())));
