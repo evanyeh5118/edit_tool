@@ -7,6 +7,7 @@
 
 const { app, BrowserWindow, dialog, ipcMain, Menu, protocol, shell } = require('electron');
 const { randomUUID } = require('node:crypto');
+const { existsSync } = require('node:fs');
 const { mkdir, readFile, rename, unlink, writeFile } = require('node:fs/promises');
 const path = require('node:path');
 const { compileLatex } = require('./latex.cjs');
@@ -18,6 +19,7 @@ const assets = new Map([
   ['/index.html', [path.join(__dirname, 'index.html'), 'text/html; charset=utf-8']],
   ['/editor.css', [path.join(__dirname, 'editor.css'), 'text/css; charset=utf-8']],
   ['/editor.mjs', [path.join(__dirname, 'editor.mjs'), 'text/javascript; charset=utf-8']],
+  ['/graph.mjs', [path.join(__dirname, 'ui', 'graph.mjs'), 'text/javascript; charset=utf-8']],
   ['/pdf.mjs', [path.join(viewer, 'build', 'pdf.mjs'), 'text/javascript; charset=utf-8']],
   ['/pdf.worker.mjs', [path.join(viewer, 'build', 'pdf.worker.min.mjs'), 'text/javascript; charset=utf-8']],
 ]);
@@ -35,6 +37,18 @@ let dirty = false;
 let permitExit = false;
 let pendingMemory = Promise.resolve();
 const memoryPath = () => path.join(app.getPath('userData'), 'workspace.json');
+const graphPath = () => path.join(app.getPath('userData'), 'manuscripts.sqlite');
+let graphStore;
+let graphQueue = Promise.resolve();
+function graphs() {
+  const { GraphStore } = require('./project/store.cjs');
+  return graphStore ??= new GraphStore(graphPath());
+}
+function queueGraph(action) {
+  const result = graphQueue.then(action);
+  graphQueue = result.catch(() => {});
+  return result;
+}
 
 function rememberWorkspace(workspace, file = null) {
   rememberedFile = file;
@@ -188,11 +202,92 @@ handle('workspace:new-folder', async (_window, parent, name) => workspaceOrThrow
 handle('workspace:save', async (_window, relative, source, revision) => workspaceOrThrow().save(relative, source, revision));
 handle('workspace:rename', async (_window, relative, name, kind) => {
   const workspace = workspaceOrThrow();
-  const entry = await workspace.renameItem(relative, name, kind);
-  if (rememberedFile === relative || rememberedFile?.startsWith(`${relative}/`)) {
-    await rememberWorkspace(workspace, entry.path + rememberedFile.slice(relative.length));
-  }
-  return entry;
+  return queueGraph(async () => {
+    let graphMoves = [];
+    const entry = await workspace.renameItem(relative, name, kind, destination => {
+      if (kind !== 'pdf' && (graphStore || existsSync(graphPath()))) {
+        graphMoves = graphs().renamePlan(workspace.root, relative, destination, kind === 'folder');
+      }
+    });
+    if (graphMoves.length) {
+      try { graphs().applyRename(graphMoves); }
+      catch {
+        try { await workspace.renameItem(entry.path, path.posix.basename(relative), kind); }
+        catch { throw new Error('The file was renamed, but its graph association could not be updated. Reopen the workspace.'); }
+        throw new Error('The rename was reverted because the manuscript graph could not be updated.');
+      }
+    }
+    if (selectedWorkspace === workspace && (rememberedFile === relative || rememberedFile?.startsWith(`${relative}/`))) {
+      await rememberWorkspace(workspace, entry.path + rememberedFile.slice(relative.length));
+    }
+    return entry;
+  });
+});
+
+// Only the saved, workspace-scoped file may select a manuscript. The renderer
+// cannot open arbitrary databases or supply a source snapshot for import.
+function graphWindow(window, relative, action) {
+  const workspace = workspaceOrThrow();
+  return queueGraph(async () => {
+    const disk = await workspace.readDocument(relative, { preserveBOM: true });
+    if (window !== mainWindow || workspace !== selectedWorkspace) throw new Error('The workspace changed. Try again.');
+    return action(workspace.root, disk);
+  });
+}
+function graphAction(channel, action) {
+  handle(`graph:${channel}`, (window, relative, ...args) => graphWindow(window, relative, (root, disk) => {
+    const store = graphs();
+    return action(store, store.requireProject(root, relative), disk.revision, ...args);
+  }));
+}
+handle('graph:state', (window, relative) => graphWindow(window, relative, (root, disk) => {
+  if (!graphStore && !existsSync(graphPath())) return { state: null };
+  const store = graphs();
+  const project = store.find(root, relative);
+  return { state: project ? store.state(project, disk.revision) : null };
+}));
+handle('graph:import', (window, relative, revision) => graphWindow(window, relative, (root, disk) => {
+  if (revision !== disk.revision) throw new Error('The saved file changed on disk. Reopen it before importing.');
+  const store = graphs();
+  return { state: store.state(store.import(root, relative, disk), disk.revision) };
+}));
+function graphAssembly(window, relative) {
+  return graphWindow(window, relative, root => {
+    const store = graphs();
+    return store.transaction(() => store.assemble(store.requireProject(root, relative)));
+  });
+}
+handle('graph:assemble', async (window, relative) => ({ latex: await graphAssembly(window, relative) }));
+handle('graph:export', async (window, relative) => {
+  const workspace = workspaceOrThrow();
+  const latex = await graphAssembly(window, relative);
+  const name = path.posix.basename(relative).replace(/\.tex$/i, '') + '-assembled.tex';
+  const choice = await dialog.showSaveDialog(window, {
+    title: 'Export Assembled Manuscript', defaultPath: path.join(workspace.root, path.posix.dirname(relative), name),
+    filters: [{ name: 'LaTeX', extensions: ['tex'] }],
+  });
+  if (choice.canceled || !choice.filePath || window !== mainWindow || workspace !== selectedWorkspace) return {};
+  const destination = await workspace.locationForSave(choice.filePath);
+  // Export only creates a new file. Even a confirmed existing path cannot replace the original.
+  return workspace.createFile(destination.parent, destination.name, latex);
+});
+graphAction('version', (store, project, _rev, module, version) => ({ latex: store.version(project, module, version).latex }));
+graphAction('propose', (store, project, _rev, module, version) => ({ proposal: store.propose(project, module, version) }));
+graphAction('decompose', (store, project, revision, module, version) => {
+  store.decompose(project, module, version);
+  return { state: store.state(project, revision) };
+});
+graphAction('modify', (store, project, revision, module, version, latex) => {
+  const nextVersion = store.modify(project, module, version, latex);
+  return { state: store.state(project, revision), nextVersion };
+});
+graphAction('activate', (store, project, revision, module, version) => {
+  store.activate(project, module, version);
+  return { state: store.state(project, revision) };
+});
+graphAction('assembly-mode', (store, project, revision, module, enabled) => {
+  store.useChildren(project, module, enabled);
+  return { state: store.state(project, revision) };
 });
 handle('workspace:reveal', async (_window, relative, folder) => {
   const workspace = workspaceOrThrow();
@@ -261,6 +356,24 @@ handle('latex:compile', async (_window, relative, source) => {
   }
 });
 
+handle('graph:preview', async (window, relative) => {
+  if (activeBuild) throw new Error('A PDF build is already running.');
+  const controller = new AbortController();
+  activeBuild = controller;
+  try {
+    const workspace = workspaceOrThrow();
+    const source = await graphAssembly(window, relative);
+    const pdf = await compileLatex(source, { signal: controller.signal });
+    controller.signal.throwIfAborted();
+    if (window !== mainWindow || workspace !== selectedWorkspace) throw new Error('The workspace changed. Try again.');
+    return { pdf: new Uint8Array(pdf) };
+  } catch (error) {
+    return { error: error.message };
+  } finally {
+    activeBuild = undefined;
+  }
+});
+
 app.whenReady().then(() => {
   protocol.handle('latexdesk', async request => {
     const url = new URL(request.url);
@@ -284,4 +397,5 @@ app.on('before-quit', event => {
   }
   activeBuild?.abort();
 });
+app.on('will-quit', () => { graphStore?.close(); });
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

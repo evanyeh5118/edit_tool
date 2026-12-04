@@ -78,7 +78,7 @@ class Workspace {
     return document;
   }
 
-  async readDocument(relative) {
+  async readDocument(relative, { preserveBOM = false } = {}) {
     const file = await open(await resolveEntry(this.root, relative, false), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const info = await file.stat();
@@ -93,7 +93,7 @@ class Workspace {
       if (filled > MAX_SOURCE) throw new Error('The LaTeX file exceeds 1 MiB.');
       const contents = bytes.subarray(0, filled);
       if (contents.includes(0)) throw new Error('The LaTeX file is not plain text.');
-      try { return { source: new TextDecoder('utf-8', { fatal: true }).decode(contents), revision: revisionOf(contents), mode: info.mode & 0o777 }; }
+      try { return { source: new TextDecoder('utf-8', { fatal: true, ignoreBOM: preserveBOM }).decode(contents), revision: revisionOf(contents), mode: info.mode & 0o777 }; }
       catch { throw new Error('The LaTeX file must be UTF-8 text.'); }
     } finally {
       await file.close();
@@ -142,7 +142,7 @@ class Workspace {
     return { revision: revisionOf(source) };
   }
 
-  async renameItem(relative, name, kind = 'tex') {
+  async renameItem(relative, name, kind = 'tex', beforeRename) {
     if (!['tex', 'pdf', 'folder'].includes(kind) || !relative) throw new Error('Choose a file or subfolder to rename.');
     const folder = kind === 'folder';
     const old = await resolveEntry(this.root, relative, folder, kind === 'pdf' ? pdfFile : texFile);
@@ -150,6 +150,7 @@ class Workspace {
     if (kind === 'pdf' && !pdfFile(name)) name = `${validateName(name)}.pdf`;
     const entry = await this.target(parent === '.' ? '' : parent, name, kind === 'tex');
     if (entry.path === relative) return { name: entry.name, path: entry.path };
+    beforeRename?.(entry.path);
     if (folder) {
       // Reserve the new name exclusively before replacing our own empty directory.
       await mkdir(entry.target);

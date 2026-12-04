@@ -36,6 +36,17 @@ The package is for local testing, not a notarized distribution. No browser, loca
 
 The sandboxed compiler runs `latexmk` over one temporary `main.tex`, with shell escape and network disabled. External figures, `\input` files, bibliographies, and packages that need helper programs are outside this step.
 
+## Manuscript graph
+
+Open a saved `.tex` file and select **Import saved source** in the right-hand **Manuscript graph** panel. The import is a separate local snapshot; graph operations do not change the ordinary `.tex` file. **Refresh graph** checks whether the saved file differs from that snapshot. Use the **Graph** toolbar button to hide or show the panel.
+
+- **Click a module block** to open or focus its center editor tab. Branches show containment, and numbers show assembly order. Collapse or expand the branches without changing the manuscript.
+- **Click Manuscript** to view the full, read-only assembly. To start splitting the underlying source, select **Open root source → Decompose…**. The offline scanner proposes child modules from recognized headings or paragraph breaks and may decline unfamiliar or ambiguous syntax. Saving the proposal retains the original; **Use child graph** explicitly switches assembly to the children. You can decompose individual modules the same way.
+- **Edit as new version** starts a module draft based on the selected version. **Review & save** compares the draft and saves it inactive. **Activate** is a separate choice and does not change the graph topology. A child graph is tied to its source version; activating another version switches that module back to source assembly.
+- **Compile Manuscript** uses the assembled active source in the existing sandbox and opens an in-memory PDF tab. It does not change ordinary files. **Export .tex** writes the same assembly to a new `.tex` file inside the workspace and refuses to replace existing files. Both operations exclude unsaved drafts and inactive versions.
+
+Graph history lives in `manuscripts.sqlite` in LaTeX Desk’s macOS application-data directory. It is scoped to the workspace and saved document path and does not travel with the source folder. Rename a file or folder in LaTeX Desk to keep that association. These features work offline; no API key or provider account is required.
+
 ## Starting point and archive
 
 The desktop shell adapts the sandboxed `BrowserWindow` and `ready-to-show` lifecycle from [Zettlr's `create-main-window.ts`](https://github.com/Zettlr/Zettlr/blob/7422b06fd7096682b1a60fb3b4ea13df7c76c238/source/app/service-providers/windows/create-main-window.ts) by Hendrik Erz and the Zettlr contributors. The app uses a narrow Electron preload bridge; it does not import Zettlr's Markdown editor, project model, or main application. See [LICENSE](LICENSE) for GPLv3 terms.
@@ -48,4 +59,4 @@ The previous web prototype and its local data are preserved in [`legacy/`](legac
 npm test
 ```
 
-The tests cover workspace-scoped reads and writes, folder navigation, new files and folders, save and rename, close protection, and saving without overwriting another editor’s changes. They also cover real MacTeX compilation, independent dirty buffers, opening PDFs in their own tabs, refreshing only the matching output, and keeping the last good PDF on disk after a failed build. Tests requiring MacTeX and `sandbox-exec` skip compilation when the tools are unavailable. `LATEX_DESK_TEST_APP` can point to the executable inside a packaged `.app` to test the package instead of the source checkout.
+The tests cover workspace-scoped reads and writes, folder navigation, new files and folders, save and rename, close protection, and saving without overwriting another editor’s changes. They also cover real MacTeX compilation, independent dirty buffers, opening PDFs in their own tabs, refreshing only the matching output, and keeping the last good PDF on disk after a failed build. Graph tests cover exact decomposition, SQLite persistence and rollback, connected module tabs and draft protection, and assembly, export, and preview workflows that leave ordinary files unchanged. Tests requiring MacTeX and `sandbox-exec` skip compilation when the tools are unavailable. `LATEX_DESK_TEST_APP` can point to the executable inside a packaged `.app` to test the package instead of the source checkout.

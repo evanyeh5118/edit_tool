@@ -34,8 +34,32 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); o
   --sidebar-width: clamp(148px, 18vw, 220px);
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--sidebar-width) minmax(0, 1fr);
+  grid-template-columns: var(--sidebar-width) minmax(0, 1fr) clamp(240px, 33vw, 510px);
 }
+.workspace:has(#graph-panel[hidden]) { grid-template-columns: var(--sidebar-width) minmax(0, 1fr); }
+#graph-panel { border-left: 1px solid var(--line); min-width: 0; overflow: auto; }
+#graph-title { margin: 0; font-size: inherit; }
+#graph-body { padding: 0.7rem; overflow-wrap: anywhere; }
+#toggle-graph, #export-graph, #graph-body button, .graph-editor-controls button { border-color: var(--line); }
+.graph-note { color: var(--muted); font-size: 0.9rem; }
+.graph-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-block: 0.5rem; }
+.graph-viewport { max-height: min(62vh, 550px); min-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; background: radial-gradient(circle, var(--line) 1px, transparent 1.15px) 2px 2px / 16px 16px, var(--paper); }
+.graph-map { position: relative; margin-inline: auto; }
+.graph-wires { position: absolute; inset: 0; pointer-events: none; }
+.graph-wires path { fill: none; stroke: var(--muted); stroke-width: 1.5; }
+.graph-wires .graph-wire-selected { stroke: var(--blue); stroke-width: 2; }
+.graph-block { position: absolute; width: 126px; height: 62px; }
+.graph-node { width: 100%; height: 100%; padding: 0.4rem 0.65rem; background: var(--background); text-align: left; box-shadow: 0 2px 5px #0002; }
+.graph-node strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; line-height: 1.12; }
+.graph-node small { display: block; color: var(--muted); margin-top: 0.3rem; white-space: nowrap; }
+#graph-body .graph-node[aria-pressed='true'], .graph-editor-controls button[aria-pressed='true'] { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); background: var(--paper); }
+.graph-branch-toggle { position: absolute; bottom: -7px; right: -7px; border-radius: 50%; width: 22px; height: 22px; padding: 0; background: var(--paper); font-weight: 700; }
+.graph-legend { margin-bottom: 0; }
+.graph-editor-controls { padding: 0.55rem 0.85rem; border-bottom: 1px solid var(--line); background: var(--background); }
+.graph-editor-controls p { margin: 0.35rem 0; }
+.graph-breadcrumb { overflow-wrap: anywhere; }
+.graph-editor-controls .graph-actions { margin: 0.25rem 0; }
+.graph-version-label { font-weight: 650; color: var(--muted); margin-right: 0.25rem; }
 .documents { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .documents > section { flex: 1 1 0; }
 .tabs { display: flex; flex: none; min-height: 38px; overflow-x: auto; border-bottom: 1px solid var(--line); }
@@ -88,3 +112,8 @@ dialog h2 { margin: 0 0 0.75rem; font-size: 1.1rem; }
 dialog label, dialog input { display: block; margin-bottom: 0.4rem; }
 dialog input { width: 100%; padding: 0.35rem; font: inherit; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 0.4rem; margin-top: 0.7rem; }
+.graph-dialog { width: min(660px, 90vw); max-height: 85vh; overflow: auto; }
+.graph-dialog textarea { width: 100%; min-height: 12rem; resize: vertical; border: 1px solid var(--line); font-size: 13px; }
+.graph-dialog pre { padding: 0.5rem; border: 1px solid var(--line); }
+.graph-diff-before { border-inline-start: 3px solid #b43a42 !important; }
+.graph-diff-after { border-inline-start: 3px solid #31934b !important; }

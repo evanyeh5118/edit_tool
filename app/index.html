@@ -10,8 +10,10 @@
   <header class="toolbar">
     <strong>LaTeX Desk</strong>
     <div class="toolbar-actions">
+      <button id="toggle-graph" aria-controls="graph-panel" aria-expanded="true">Graph</button>
       <button id="save" title="Save (⌘S)">Save</button>
-      <button id="compile" class="primary" title="Compile PDF (⌘↵)">Compile PDF <small>⌘↵</small></button>
+      <button id="export-graph" hidden>Export .tex</button>
+      <button id="compile" class="primary" title="Compile PDF (⌘↵)"><span id="compile-label">Compile PDF</span> <small>⌘↵</small></button>
     </div>
   </header>
   <main class="workspace">
@@ -34,6 +36,7 @@
           <label id="source-name" for="source">main.tex</label>
           <div class="pane-actions"><span id="source-state"></span><button id="source-zoom" aria-label="Reset LaTeX zoom" title="Reset LaTeX zoom (Control-scroll to zoom)">100%</button></div>
         </div>
+        <div id="graph-editor-controls" class="graph-editor-controls" hidden></div>
         <textarea id="source" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
         <details id="errors" hidden><summary>Compiler output</summary><pre id="log"></pre></details>
       </section>
@@ -55,6 +58,10 @@
       </section>
       <section id="empty-panel" hidden><p>Choose a .tex or .pdf file from the sidebar.</p></section>
     </div>
+    <aside id="graph-panel" aria-labelledby="graph-title">
+      <div class="pane-heading"><h2 id="graph-title">Manuscript graph</h2></div>
+      <div id="graph-body"><p>Open a saved LaTeX file to work with its graph.</p></div>
+    </aside>
   </main>
   <footer id="status" role="status" aria-live="polite">Ready</footer>
   <dialog id="name-dialog" aria-labelledby="name-title">

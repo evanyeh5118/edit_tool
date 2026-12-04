@@ -4,6 +4,19 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('latexDesk', {
   compile: (relative, source) => ipcRenderer.invoke('latex:compile', relative, source),
+  graph: {
+    state: relative => ipcRenderer.invoke('graph:state', relative),
+    import: (relative, revision) => ipcRenderer.invoke('graph:import', relative, revision),
+    version: (relative, module, version) => ipcRenderer.invoke('graph:version', relative, module, version),
+    propose: (relative, module, version) => ipcRenderer.invoke('graph:propose', relative, module, version),
+    decompose: (relative, module, version) => ipcRenderer.invoke('graph:decompose', relative, module, version),
+    modify: (relative, module, version, latex) => ipcRenderer.invoke('graph:modify', relative, module, version, latex),
+    activate: (relative, module, version) => ipcRenderer.invoke('graph:activate', relative, module, version),
+    useChildren: (relative, module, enabled) => ipcRenderer.invoke('graph:assembly-mode', relative, module, enabled),
+    assemble: relative => ipcRenderer.invoke('graph:assemble', relative),
+    export: relative => ipcRenderer.invoke('graph:export', relative),
+    preview: relative => ipcRenderer.invoke('graph:preview', relative),
+  },
   openFolder: () => ipcRenderer.invoke('workspace:choose'),
   restoreWorkspace: () => ipcRenderer.invoke('workspace:restore'),
   listFolder: relative => ipcRenderer.invoke('workspace:list', relative),

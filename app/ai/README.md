@@ -1,6 +1,6 @@
 # AI integration scaffold
 
-This layout reserves space for the AI integration described in [`blueprint/object.md`](../../blueprint/object.md). It contains no runtime code. The current editor and Electron entry points are unchanged.
+This layout reserves space for the AI integration described in [`blueprint/object.md`](../../blueprint/object.md). No live provider is wired up. The existing offline graph panel (`app/ui/graph.mjs`) uses `app/project/` for SQLite storage, conservative LaTeX decomposition, and version history.
 
 | Path | Planned responsibility |
 | --- | --- |
@@ -16,4 +16,4 @@ This layout reserves space for the AI integration described in [`blueprint/objec
 - AI is opt-in. Keys stay in OS-backed credential storage. Users can inspect the selected context before it leaves the app; the model has no direct filesystem, shell, or browsing access.
 - A rewrite proposes a new, inactive version. A decomposition proposes a graph over unchanged LaTeX slices. Neither operation overwrites source or changes manuscript assembly automatically.
 
-The first integration will target one provider and the rewrite review flow. The other provider adapters and decomposition are deferred.
+The first provider integration will target one provider and the existing rewrite review flow. Other adapters and AI-assisted decomposition are deferred. The offline decomposition materializer already validates proposals against locally recognized boundaries and reconstructs source from original slices.
