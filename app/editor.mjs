@@ -1,4 +1,4 @@
-import { button, createGraphPanel, decompositionReview, el, review, reviewChanges } from '/graph.mjs';
+import { button, createGraphPanel, el, review, reviewChanges } from '/graph.mjs';
 
 const STARTER = String.raw`\documentclass{article}
 \usepackage{amsmath}
@@ -40,8 +40,8 @@ const status = message => { get('status').textContent = message; };
 const show = (id, yes) => { get(id).hidden = !yes; };
 const graph = createGraphPanel({ api: api.graph, checked, current: currentGraph,
   selection: () => active?.moduleId,
-  importSource: () => active?.kind === 'tex' && active.path ? { revision: active.revision, dirty: dirty(active) } : undefined,
-  openNode: (doc, module) => module.parent_id ? openModule(doc, module) : openAssembly(doc),
+  openNode: openModule,
+  undoStructure,
   onState: doc => { if (active?.graphSource === doc && sourceTab(active)) graphEditorControls(); },
   transact, status });
 
@@ -69,6 +69,10 @@ function controls() {
   source.disabled = !sourceTab(active);
   get('save').disabled = switching || !(active?.kind === 'tex' || (active?.draft && dirty(active)));
   get('save').textContent = graphMode ? 'Save version' : 'Save';
+  show('split-line', (active?.kind === 'tex' && !!active.path) || active?.kind === 'module');
+  get('split-line').disabled = switching;
+  show('view-manuscript', !!currentGraph() && active?.kind !== 'assembly');
+  get('view-manuscript').disabled = switching;
   show('export-graph', graphMode);
   get('export-graph').disabled = switching;
   get('compile-label').textContent = graphMode ? 'Compile Manuscript' : 'Compile PDF';
@@ -217,9 +221,7 @@ async function openEntry(entry) {
 
 source.addEventListener('input', () => {
   if (active?.kind !== 'tex' && !active?.draft) return;
-  const wasDirty = dirty(active);
   active.buffer = source.value;
-  if (active.kind === 'tex' && wasDirty !== dirty(active)) graph.dirtyChanged();
   updateTabLabel(active);
   sourceState();
   controls();
@@ -271,7 +273,7 @@ async function openModule(doc, module) {
     const { latex } = await checked(api.graph.version(doc.path, module.id, module.active_version_id));
     const buffer = normalized(latex);
     tab = { id: ++serial, kind: 'module', graphSource: doc, moduleId: module.id,
-      name: module.parent_id ? module.title : 'Manuscript source', version: module.active_version_id, latex, buffer, baseline: buffer };
+      name: module.title, version: module.active_version_id, latex, buffer, baseline: buffer };
     tabs.push(tab);
   }
   await activate(tab);
@@ -319,6 +321,60 @@ async function setGraphState(doc, state, assemblyChanged = false) {
   }
 }
 
+function ensureNoDrafts(doc, affected) {
+  for (const tab of tabs) {
+    if (tab.graphSource === doc && dirty(tab) && affected.includes(tab.moduleId)) {
+      throw new Error(`Save or discard the draft in ${tab.name} before changing its structure.`);
+    }
+  }
+}
+
+async function finishStructure(doc, { state, opened }, message) {
+  await setGraphState(doc, state, true);
+  const live = new Set(state.modules.map(module => module.id));
+  // Clean tabs for retired nodes close, but never silently discard a draft.
+  tabs = tabs.filter(tab => tab.graphSource !== doc || tab.kind !== 'module' || live.has(tab.moduleId) || dirty(tab));
+  for (const module of doc.collapsed) if (!live.has(module)) doc.collapsed.delete(module);
+  for (const tab of tabs) {
+    if (tab.kind !== 'module' || tab.graphSource !== doc || dirty(tab) || !live.has(tab.moduleId)) continue;
+    if (state.versions.some(version => version.id === tab.version && version.module_id === tab.moduleId)) continue;
+    const module = state.modules.find(item => item.id === tab.moduleId);
+    const { latex } = await checked(api.graph.version(doc.path, module.id, module.active_version_id));
+    const buffer = normalized(latex);
+    Object.assign(tab, { draft: false, latex, buffer, baseline: buffer, version: module.active_version_id, start: 0, end: 0, scroll: 0 });
+    showEditingState(tab);
+  }
+  drawTabs();
+  const target = state.modules.find(module => module.id === opened);
+  if (target) { await openModule(doc, target); source.setSelectionRange(0, 0); source.focus(); }
+  status(message);
+}
+
+async function splitAtCaret() {
+  const tab = active;
+  if (!tab || (tab.kind !== 'tex' && tab.kind !== 'module')) return;
+  if (dirty(tab) || tab.draft) throw new Error('Save or discard the draft before splitting. Activate the saved version you want to split.');
+  const doc = currentGraph();
+  if (!doc) throw new Error('Save the LaTeX file before splitting.');
+  const line = 1 + (source.value.slice(0, source.selectionStart).match(/\n/g)?.length ?? 0);
+  const result = await checked(tab.kind === 'tex'
+    ? api.graph.splitFile(doc.path, tab.revision, line)
+    : api.graph.splitModule(doc.path, tab.moduleId, tab.version, line));
+  await finishStructure(doc, result, `Split before line ${line}. The assembled LaTeX is unchanged.`);
+}
+
+async function mergeFirst(doc, parent, child, version) {
+  ensureNoDrafts(doc, [parent.id, child.id]);
+  const result = await checked(api.graph.mergeFirst(doc.path, parent.id, child.id, version));
+  await finishStructure(doc, result, 'Merged with the first child. The assembled LaTeX is unchanged.');
+}
+
+async function undoStructure(doc) {
+  ensureNoDrafts(doc, doc.state.structureUndo.affected);
+  const result = await checked(api.graph.undoStructure(doc.path));
+  await finishStructure(doc, result, 'Undid the last structure change. The assembled LaTeX is unchanged.');
+}
+
 async function saveModule(tab) {
   if (!tab.draft || !dirty(tab)) return true;
   const endings = new Set(tab.latex.match(/\r\n|\r|\n/g) ?? []);
@@ -345,10 +401,8 @@ function graphEditorControls() {
   const run = action => () => void transact(action);
   const state = doc.state;
   if (tab.kind === 'assembly') {
-    const root = state?.modules?.find(module => !module.parent_id);
     const row = el('div', undefined, 'graph-actions');
-    if (root) row.append(button('Open root source', run(() => openModule(doc, root))));
-    row.append(el('span', 'Compile and export use saved active versions only.', 'graph-note'));
+    row.append(el('span', 'Read-only manuscript. Select a graph block to edit its own source.', 'graph-note'));
     area.append(row);
     return;
   }
@@ -387,6 +441,8 @@ function graphEditorControls() {
     message.textContent = 'Saving creates an inactive version. The current manuscript will not change.' +
       (mixed ? ' Mixed line endings will use LF in the new version.' : '');
   } else {
+    const first = state.modules.find(item => item.parent_id === module.id && item.position === 0);
+    if (first) actions.append(button('Merge with First Child', run(() => mergeFirst(doc, module, first, tab.version))));
     actions.append(button('Edit as new version', () => {
       if (switching) return;
       tab.draft = true;
@@ -394,32 +450,12 @@ function graphEditorControls() {
       source.focus();
     }));
     if (tab.version !== module.active_version_id) actions.append(button(`Activate V${viewed.ordinal}`, run(async () => {
-      if (module.use_children && !await review('Switch to source?', el('p', 'Activating this version switches this module from its child graph back to version source.'), 'Activate version')) return;
       const { state: next } = await checked(api.graph.activate(doc.path, module.id, tab.version));
       await setGraphState(doc, next, true);
       showEditingState(tab);
       status(`Activated V${viewed.ordinal}.`);
     })));
-    if (!module.split_version_id) actions.append(button('Decompose…', run(async () => {
-      const { proposal } = await checked(api.graph.propose(doc.path, module.id, tab.version));
-      if (!await decompositionReview(proposal)) return;
-      const { state: next } = await checked(api.graph.decompose(doc.path, module.id, tab.version));
-      await setGraphState(doc, next);
-      showEditingState(tab);
-      status('Saved the child graph. Manuscript assembly was not changed.');
-    })));
-    if (module.split_version_id) {
-      const available = module.active_version_id === module.split_version_id;
-      const base = versions.find(version => version.id === module.split_version_id);
-      actions.append(button(module.use_children ? 'Use active source' : 'Use child graph', run(async () => {
-        const { state: next } = await checked(api.graph.useChildren(doc.path, module.id, !module.use_children));
-        await setGraphState(doc, next, true);
-        showEditingState(tab);
-        status('Updated manuscript assembly.');
-      }), !available));
-      message.textContent = `Assembly: ${module.use_children ? 'child modules' : 'active source'}. Child graph based on V${base.ordinal}.` +
-        (available ? '' : ' Activate that version to include its children.');
-    } else message.textContent = 'Only the active version contributes to manuscript assembly.';
+    message.textContent = 'This block contributes its active source, followed by its children in order.';
   }
   area.append(el('div', moduleTrail(tab), 'graph-note graph-breadcrumb'), row, actions, message);
 }
@@ -861,6 +897,8 @@ const commands = {
   save: () => void transact(() => saveTab(active)),
   'save-as': () => void transact(() => active?.kind === 'assembly' ? exportGraph() : saveTab(active, true)),
   'export-graph': () => void transact(exportGraph),
+  'split-line': () => void transact(splitAtCaret),
+  'view-manuscript': () => void transact(() => { const doc = currentGraph(); if (doc) return openAssembly(doc); }),
   rename: () => renameItem(),
   reveal: () => revealItem(),
   'close-tab': () => closeTab(),
@@ -868,7 +906,7 @@ const commands = {
   quit: () => exit('quit'),
   compile: () => active?.graphSource ? void transact(() => compileGraph(active.graphSource)) : void compileDocument(),
 };
-for (const id of ['open-folder', 'save', 'compile', 'export-graph']) get(id).addEventListener('click', commands[id]);
+for (const id of ['open-folder', 'save', 'compile', 'export-graph', 'split-line', 'view-manuscript']) get(id).addEventListener('click', commands[id]);
 get('toggle-graph').addEventListener('click', event => {
   const visible = get('graph-panel').hidden;
   show('graph-panel', visible);

@@ -22,7 +22,7 @@
 [hidden] { display: none !important; }
 body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; color: var(--text); background: var(--background); }
 .toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.65rem 1rem; border-bottom: 1px solid var(--line); }
-.toolbar-actions { display: flex; align-items: center; gap: 0.55rem; }
+.toolbar-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 0.55rem; }
 #save, #refresh-pdf, #source-zoom, #pdf-zoom { border-color: var(--line); }
 #source-zoom, #pdf-zoom { min-width: 4.1em; padding-inline: 0.4rem; font-size: 0.9rem; font-variant-numeric: tabular-nums; }
 button { font: inherit; color: inherit; background: transparent; padding: 0.36rem 0.75rem; border: 1px solid transparent; border-radius: 6px; cursor: pointer; }
@@ -40,7 +40,7 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); o
 #graph-panel { border-left: 1px solid var(--line); min-width: 0; overflow: auto; }
 #graph-title { margin: 0; font-size: inherit; }
 #graph-body { padding: 0.7rem; overflow-wrap: anywhere; }
-#toggle-graph, #export-graph, #graph-body button, .graph-editor-controls button { border-color: var(--line); }
+#toggle-graph, #view-manuscript, #export-graph, #split-line, #graph-body button, .graph-editor-controls button { border-color: var(--line); }
 .graph-note { color: var(--muted); font-size: 0.9rem; }
 .graph-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-block: 0.5rem; }
 .graph-viewport { max-height: min(62vh, 550px); min-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; background: radial-gradient(circle, var(--line) 1px, transparent 1.15px) 2px 2px / 16px 16px, var(--paper); }

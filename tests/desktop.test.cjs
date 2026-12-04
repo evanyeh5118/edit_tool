@@ -76,7 +76,7 @@ async function controlScroll(page, target, deltaY) {
   finally { await page.keyboard.up('Control'); }
 }
 
-test('imports, decomposes, versions and previews a local manuscript graph', { timeout: 90_000 }, async t => {
+test('registers, versions and previews a local manuscript graph', { timeout: 90_000 }, async t => {
   const base = await fixture(t, 'graph');
   const root = path.join(base, 'Research');
   const profile = path.join(base, 'Profile');
@@ -92,67 +92,60 @@ test('imports, decomposes, versions and previews a local manuscript graph', { ti
   let page = await openFolder(electron, root);
   await page.getByRole('button', { name: 'paper.tex', exact: true }).click();
   let panel = page.getByRole('complementary', { name: 'Manuscript graph' });
-  await panel.getByRole('button', { name: 'Import saved source' }).waitFor();
+  await panel.getByRole('button', { name: 'paper', exact: true }).waitFor();
   const graphBox = await panel.boundingBox();
   const editorBox = await page.locator('.documents').boundingBox();
   assert.ok(graphBox.x >= editorBox.x + editorBox.width - 1);
   await page.getByRole('button', { name: 'Graph', exact: true }).click();
   assert.equal(await panel.isVisible(), false);
   await page.getByRole('button', { name: 'Graph', exact: true }).click();
-  await panel.getByRole('button', { name: 'Import saved source' }).click();
-  const manuscript = name => page.getByRole('complementary', { name: 'Manuscript graph' }).getByRole('button', { name, exact: true });
-  const introduction = () => manuscript('Introduction').and(page.getByTitle(/^Introduction · 1 ·/));
+  const node = name => page.getByRole('complementary', { name: 'Manuscript graph' }).getByRole('button', { name, exact: true });
+  const view = () => page.getByRole('button', { name: 'View Assembled Manuscript' }).click();
   const assembled = () => page.getByRole('textbox', { name: 'paper.tex · Assembled' });
-  await manuscript('Manuscript').click();
+  assert.equal(await node('Manuscript').count(), 0);
+  await view();
   await assembled().waitFor();
   assert.equal(await assembled().inputValue(), source);
   assert.equal(await assembled().getAttribute('readonly'), '');
-  await page.getByRole('button', { name: 'Open root source' }).click();
-  const decompose = page.getByRole('button', { name: 'Decompose…', exact: true });
-  await decompose.click();
-  await page.getByRole('dialog', { name: 'Review decomposition' }).getByRole('button', { name: 'Cancel' }).click();
-  assert.equal(await manuscript('Introduction').count(), 0);
-  await decompose.click();
-  await page.getByRole('button', { name: 'Save child graph' }).click();
-  await page.getByText('Assembly: active source. Child graph based on V1.', { exact: true }).waitFor();
-  await manuscript('Collapse Manuscript').click();
-  assert.equal(await manuscript('Introduction').count(), 0);
-  await manuscript('Expand Manuscript').click();
-  await page.getByRole('button', { name: 'Use child graph' }).click();
-  await page.getByText('Assembly: child modules. Child graph based on V1.', { exact: true }).waitFor();
-  await manuscript('Introduction').press('Enter');
-  await tab(page, 'Introduction').waitFor();
-  assert.equal(await manuscript('Introduction').getAttribute('aria-pressed'), 'true');
-  await manuscript('Introduction').click();
-  assert.equal(await tab(page, 'Introduction').count(), 1);
-  const edit = page.getByRole('textbox', { name: 'Introduction', exact: true });
+  await node('paper').press('Enter');
+  const edit = page.getByRole('textbox', { name: 'paper', exact: true });
+  await edit.waitFor();
+  await edit.evaluate(input => {
+    const offset = input.value.indexOf('\\section{Results}');
+    input.setSelectionRange(offset, offset);
+  });
+  await page.getByRole('button', { name: 'Split Before This Line' }).click();
+  await tab(page, 'Part 2').waitFor();
+  await node('paper').click();
+  assert.equal(await node('paper').getAttribute('aria-pressed'), 'true');
+  assert.equal(await tab(page, 'paper').count(), 1);
   await page.getByRole('button', { name: 'Edit as new version' }).click();
   const draft = (await edit.inputValue()).replace('First paragraph.', 'Revised paragraph.');
   await edit.fill(draft);
   await electron.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 2 }); });
-  await page.getByRole('button', { name: 'Close Introduction' }).click();
+  await page.getByRole('button', { name: 'Close paper', exact: true }).click();
   await waitReady(page);
-  await tab(page, 'Introduction (modified)').waitFor();
-  await manuscript('Manuscript').click();
+  await tab(page, 'paper (modified)').waitFor();
+  await view();
   assert.equal(await assembled().inputValue(), source);
-  await manuscript('Introduction').click();
+  await node('paper').click();
   assert.equal(await edit.inputValue(), draft);
   await page.getByRole('button', { name: 'Review & save' }).click();
   await page.getByRole('dialog', { name: 'Review changes' }).getByText(/Revised paragraph/).waitFor();
   await page.getByRole('button', { name: 'Save inactive version' }).click();
-  await page.getByRole('button', { name: 'V2', exact: true }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'V1 · Active', exact: true }).count(), 1);
-  await manuscript('Manuscript').click();
+  await page.getByRole('button', { name: 'V3', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'V2 · Active', exact: true }).count(), 1);
+  await view();
   assert.equal(await assembled().inputValue(), source);
-  await manuscript('Introduction').click();
+  await node('paper').click();
   const wires = panel.locator('.graph-wires path');
   const topology = () => wires.evaluateAll(paths => paths.map(edge => edge.getAttribute('d')));
   const unchanged = await topology();
-  assert.equal(unchanged.length, 2);
-  await page.getByRole('button', { name: 'Activate V2', exact: true }).click();
-  await page.getByRole('button', { name: 'V2 · Active', exact: true }).waitFor();
+  assert.equal(unchanged.length, 1);
+  await page.getByRole('button', { name: 'Activate V3', exact: true }).click();
+  await page.getByRole('button', { name: 'V3 · Active', exact: true }).waitFor();
   assert.deepEqual(await topology(), unchanged);
-  await manuscript('Manuscript').click();
+  await view();
   const revised = source.replace('First paragraph.', 'Revised paragraph.');
   assert.equal(await assembled().inputValue(), revised);
   const pickExport = destination => electron.evaluate(({ dialog }, filePath) => {
@@ -168,24 +161,18 @@ test('imports, decomposes, versions and previews a local manuscript graph', { ti
   await exportButton.click();
   await page.getByText(/Exported exported.tex/).waitFor();
   assert.equal(await readFile(exported, 'utf8'), revised);
-  await manuscript('Introduction').click();
-  await decompose.click();
-  await page.getByRole('button', { name: 'Save child graph' }).click();
-  await manuscript('Part 2').waitFor();
-  await manuscript('Collapse Introduction').click();
-  assert.equal(await manuscript('Part 2').count(), 0);
-  assert.equal(await manuscript('Results').count(), 1);
-  await manuscript('Expand Introduction').click();
-  await manuscript('Part 2').click();
-  await tab(page, 'Part 2').waitFor();
-  assert.match(await page.getByRole('textbox', { name: 'Part 2', exact: true }).inputValue(), /Second paragraph/);
+  await node('Collapse paper').click();
+  assert.equal(await node('Part 2').count(), 0);
+  await node('Expand paper').click();
+  await node('Part 2').click();
+  assert.match(await page.getByRole('textbox', { name: 'Part 2', exact: true }).inputValue(), /Findings/);
   if (await hasMacTeX()) {
     await page.getByRole('button', { name: /Compile Manuscript/ }).click();
     await tab(page, 'paper.tex · Graph PDF').waitFor({ timeout: 65_000 });
     await page.getByRole('img', { name: 'PDF page 1' }).waitFor();
     assert.match(await readFile(priorPdf, 'utf8'), /never replaced/);
-    await introduction().click();
-    await page.getByRole('button', { name: 'V2 · Active', exact: true }).waitFor();
+    await node('paper').click();
+    await page.getByRole('button', { name: 'V3 · Active', exact: true }).waitFor();
   }
   assert.equal(await readFile(onDisk, 'utf8'), source);
   await tab(page, 'paper.tex').click();
@@ -193,9 +180,9 @@ test('imports, decomposes, versions and previews a local manuscript graph', { ti
   await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill('renamed');
   await page.getByRole('dialog').getByRole('button', { name: 'Rename', exact: true }).click();
   await page.getByText('Renamed to renamed.tex', { exact: true }).waitFor();
-  await introduction().click();
-  await page.getByRole('button', { name: 'V2 · Active', exact: true }).waitFor();
-  await manuscript('Manuscript').click();
+  await node('paper').click();
+  await page.getByRole('button', { name: 'V3 · Active', exact: true }).waitFor();
+  await view();
   assert.equal(await page.getByRole('textbox', { name: 'renamed.tex · Assembled' }).inputValue(), revised);
   await electron.close();
   electron = undefined;
@@ -203,9 +190,98 @@ test('imports, decomposes, versions and previews a local manuscript graph', { ti
   electron = await launch(profile);
   page = await electron.firstWindow();
   panel = page.getByRole('complementary', { name: 'Manuscript graph' });
-  await panel.getByText(/differs from the imported snapshot/).waitFor();
-  await introduction().click();
-  await page.getByRole('button', { name: 'V2 · Active', exact: true }).waitFor();
+  await panel.getByText(/differs from the registered snapshot/).waitFor();
+  await node('paper').click();
+  await page.getByRole('button', { name: 'V3 · Active', exact: true }).waitFor();
+});
+
+test('splits at the caret, nests children, merges and undoes without changing manuscript bytes', { timeout: 65_000 }, async t => {
+  const root = await fixture(t, 'manual-structure');
+  const filename = path.join(root, 'manual.tex');
+  const original = '\ufeffFirst 😀\r\nSecond β\r\nThird γ\r\nFourth δ\r\n';
+  await writeFile(filename, original);
+  const electron = await launch();
+  t.after(async () => {
+    await electron.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1 }); });
+    await electron.close();
+  });
+  const page = await openFolder(electron, root);
+  const graph = page.getByRole('complementary', { name: 'Manuscript graph' });
+  const node = (name, order) => {
+    const item = graph.getByRole('button', { name, exact: true });
+    return order ? item.and(page.getByTitle(new RegExp(`^${name} · ${order.replaceAll('.', '\\.') } ·`))) : item;
+  };
+  const editor = page.locator('#source');
+  const split = page.getByRole('button', { name: 'Split Before This Line' });
+  const caret = async (needle, column) => editor.evaluate((input, { needle, column }) => {
+    const offset = input.value.indexOf(needle);
+    if (offset < 0) throw new Error('Expected caret line was not found');
+    input.focus();
+    input.setSelectionRange(offset + column, offset + column);
+  }, { needle, column });
+
+  await page.getByRole('button', { name: 'manual.tex', exact: true }).click();
+  await node('manual').waitFor();
+  await page.getByRole('textbox', { name: 'manual.tex', exact: true }).waitFor();
+  const saved = await editor.inputValue();
+  await editor.fill(`${saved}Unsaved draft`);
+  await split.click();
+  await page.getByText(/Save or discard the draft before splitting/).waitFor();
+  await editor.fill(saved);
+  await caret('Fourth δ', 3);
+  await split.click();
+  await tab(page, 'Part 2').waitFor();
+  assert.equal(await node('Part 2', '1.1').getAttribute('aria-pressed'), 'true');
+  assert.equal(await editor.inputValue(), 'Fourth δ\n');
+  assert.equal(await node('Manuscript').count(), 0);
+  assert.deepEqual(await readdir(root), ['manual.tex']);
+
+  await node('manual').click();
+  await caret('Second β', 2);
+  await split.click();
+  await tab(page, 'Part 3').waitFor();
+  assert.equal(await editor.inputValue(), 'Second β\nThird γ\n');
+  await caret('Third γ', 2);
+  await split.click();
+  await node('Part 2', '1.1.1').waitFor();
+  await page.getByText('Split before line 2. The assembled LaTeX is unchanged.').waitFor();
+  assert.equal(await editor.inputValue(), 'Third γ\n');
+  assert.equal(await graph.locator('.graph-wires path').count(), 3);
+  await node('Part 3').click();
+  await page.getByRole('button', { name: 'Edit as new version' }).click();
+  await editor.fill('Local draft');
+  await node('manual').click();
+  await page.getByRole('button', { name: 'Merge with First Child' }).click();
+  await page.getByText(/Save or discard the draft in Part 3/).waitFor();
+  await node('Part 3').click();
+  assert.equal(await editor.inputValue(), 'Local draft');
+  await page.getByRole('button', { name: 'Discard draft', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: 'Discard draft' }).click();
+
+  await node('manual').click();
+  await page.getByRole('button', { name: 'Merge with First Child' }).click();
+  await page.getByText('Merged with the first child. The assembled LaTeX is unchanged.').waitFor();
+  assert.match(await editor.inputValue(), /First 😀\nSecond β\n$/);
+  assert.equal(await graph.locator('.graph-wires path').count(), 2);
+  assert.equal(await node('Part 3').count(), 0);
+  await node('Part 2', '1.1').click();
+  assert.equal(await editor.inputValue(), 'Third γ\n');
+  await node('Undo Last Structure Change').click();
+  await node('Part 3').waitFor();
+  assert.equal(await graph.locator('.graph-wires path').count(), 3);
+  await page.getByRole('button', { name: 'View Assembled Manuscript' }).click();
+  await tab(page, 'manual.tex · Assembled').waitFor();
+  assert.equal((await editor.inputValue()).replace(/^\ufeff/, ''), saved.replace(/^\ufeff/, ''));
+  assert.deepEqual(await readdir(root), ['manual.tex']);
+  assert.equal(await readFile(filename, 'utf8'), original);
+
+  const exported = path.join(root, 'exported.tex');
+  await electron.evaluate(({ dialog }, filePath) => {
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath });
+  }, exported);
+  await page.getByRole('button', { name: 'Export .tex' }).click();
+  await page.getByText(/Exported exported.tex/).waitFor();
+  assert.deepEqual(await readFile(exported), await readFile(filename));
 });
 
 test('native sidebar menus target root, folders, and inactive files correctly', { timeout: 45_000 }, async t => {

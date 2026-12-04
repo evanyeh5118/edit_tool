@@ -40,7 +40,7 @@ function importSource(store, workspace = '/a', file = 'Drafts/a.tex', source = S
   return store.import(workspace, file, { source, revision: 'r1' });
 }
 
-const rootOf = state => state.modules.find(module => module.parent_id === null);
+const rootOf = state => state.modules.find(module => module.parent_id === state.rootId);
 
 function topology(state) {
   return { modules: state.modules.map(({ id, parent_id, position, title }) => ({ id, parent_id, position, title })), edges: state.edges };
@@ -98,33 +98,25 @@ test('a fake model proposal can name slices but cannot alter LaTeX or cut inside
   assert.throws(() => materializeDecomposition(source, fake), /Invalid decomposition proposal/);
 });
 
-test('recursive decomposition is lossless and requires an explicit assembly choice', t => {
+test('registration is idempotent and the hidden manuscript root cannot be edited', t => {
   const store = open(t);
   const project = importSource(store);
-  const root = rootOf(store.state(project, 'r1'));
-  assert.throws(() => store.useChildren(project, root.id, true), /Activate/);
-  store.decompose(project, root.id, root.active_version_id);
-  const state = store.state(project, 'r1');
-  const [intro, results] = state.modules.filter(module => module.parent_id === root.id);
-  assert.deepEqual(state.edges, [{ source: intro.id, target: results.id, type: 'sequence' }]);
-  assert.equal(rootOf(state).use_children, 0);
+  const { rootId, modules } = store.state(project, 'r1');
+  assert.equal(modules.length, 1);
+  assert.equal(modules[0].parent_id, rootId);
+  assert.equal(store.import('/a', 'Drafts/a.tex', { source: 'Changed on disk', revision: 'r2' }).id, project.id);
+  assert.equal(store.state(project, 'r2').stale, true);
   assert.equal(store.assemble(project), SOURCE);
-  store.useChildren(project, root.id, true);
-  store.decompose(project, intro.id, intro.active_version_id);
-  store.useChildren(project, intro.id, true);
-  assert.equal(store.state(project, 'r1').modules.length, 5);
-  assert.equal(store.assemble(project), SOURCE);
-  assert.throws(() => store.decompose(project, root.id, root.active_version_id), /already/);
+  assert.throws(() => store.visibleModule(project, rootId), /not an editable module/);
 });
 
 test('modification keeps topology and source intact until activation', t => {
   const store = open(t);
   const project = importSource(store);
   const root = rootOf(store.state(project, 'r1'));
-  store.decompose(project, root.id, root.active_version_id);
-  store.useChildren(project, root.id, true);
+  store.split(project, root.id, root.active_version_id, 8);
   const before = store.state(project, 'r1');
-  const first = before.modules.find(module => module.parent_id === root.id);
+  const first = rootOf(before);
   const original = store.version(project, first.id, first.active_version_id).latex;
   const edit = original.replace('First paragraph.', 'An alternate paragraph.');
   const next = store.modify(project, first.id, first.active_version_id, edit);
@@ -136,24 +128,20 @@ test('modification keeps topology and source intact until activation', t => {
   assert.equal(store.assemble(project), SOURCE.replace('First paragraph.', 'An alternate paragraph.'));
   assert.deepEqual(topology(store.state(project, 'r1')), topology(before));
   assert.equal(store.version(project, first.id, first.active_version_id).latex, original);
-  assert.throws(() => store.activate(project, root.id, next), /not in this module/);
-  const rootEdit = store.modify(project, root.id, root.active_version_id, SOURCE.replace('Third paragraph.', 'Replacement.'));
-  store.activate(project, root.id, rootEdit);
-  assert.equal(rootOf(store.state(project, 'r1')).use_children, 0);
-  assert.throws(() => store.useChildren(project, root.id, true), /Activate/);
+  assert.throws(() => store.activate(project, before.rootId, next), /not an editable module/);
 });
 
-test('invalid SQLite writes and a partial decomposition roll back', t => {
+test('invalid SQLite writes and a partial split roll back', t => {
   const store = open(t);
   const project = importSource(store);
   const root = rootOf(store.state(project, 'r1'));
   const invalid = '00000000-0000-0000-0000-000000000000';
   assert.throws(() => store.transaction(() => store.run('UPDATE modules SET active_version_id = ? WHERE id = ?', invalid, root.id)), /FOREIGN KEY/);
-  store.db.exec(`CREATE TRIGGER fail_second BEFORE INSERT ON modules WHEN NEW.position = 1 BEGIN SELECT raise(ABORT, 'test rollback'); END;`);
-  assert.throws(() => store.decompose(project, root.id, root.active_version_id), /test rollback/);
+  store.db.exec(`CREATE TRIGGER fail_child BEFORE INSERT ON modules WHEN NEW.parent_id = '${root.id}' BEGIN SELECT raise(ABORT, 'test rollback'); END;`);
+  assert.throws(() => store.split(project, root.id, root.active_version_id, 8), /test rollback/);
   assert.equal(store.state(project, 'r1').modules.length, 1);
   assert.equal(store.state(project, 'r1').versions.length, 1);
-  assert.equal(rootOf(store.state(project, 'r1')).split_version_id, null);
+  assert.equal(rootOf(store.state(project, 'r1')).active_version_id, root.active_version_id);
   assert.equal(store.assemble(project), SOURCE);
 });
 

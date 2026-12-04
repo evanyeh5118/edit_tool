@@ -35,20 +35,6 @@ export function review(title, content, acceptLabel) {
   });
 }
 
-export function decompositionReview({ prefix, suffix, parts }) {
-  const body = el('div');
-  body.append(el('p', 'These modules are exact slices of the selected version. Saving the child graph does not change assembly.'));
-  const detail = (title, text) => {
-    const item = el('details');
-    item.append(el('summary', title), el('pre', text));
-    return item;
-  };
-  if (prefix) body.append(detail('Preserved LaTeX before the modules', prefix));
-  for (const [index, part] of parts.entries()) body.append(detail(`${index + 1}. ${part.title}`, part.latex));
-  if (suffix) body.append(detail('Preserved LaTeX after the modules', suffix));
-  return review('Review decomposition', body, 'Save child graph');
-}
-
 export function reviewChanges(before, after) {
   const split = text => text.match(/[^\r\n]*(?:\r\n|\n|\r|$)/g).filter(Boolean);
   const oldLines = split(before), newLines = split(after);
@@ -66,7 +52,6 @@ const NODE_WIDTH = 126, NODE_HEIGHT = 62, COLUMN = 148, LEVEL = 108, PAD = 18;
 const svg = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
 
 function layout(state, collapsed) {
-  const root = state.modules.find(module => !module.parent_id);
   const children = new Map();
   for (const module of state.modules) {
     if (!children.has(module.parent_id)) children.set(module.parent_id, []);
@@ -88,11 +73,11 @@ function layout(state, collapsed) {
     }
     return node;
   }
-  visit(root, 0, [], null);
-  return { nodes, links, width: PAD * 2 + NODE_WIDTH + (leaves - 1) * COLUMN, height: PAD * 2 + maxDepth * LEVEL + NODE_HEIGHT };
+  for (const root of children.get(state.rootId) ?? []) visit(root, 0, [root.position + 1], null);
+  return { nodes, links, width: PAD * 2 + NODE_WIDTH + Math.max(0, leaves - 1) * COLUMN, height: PAD * 2 + maxDepth * LEVEL + NODE_HEIGHT };
 }
 
-export function createGraphPanel({ api, checked, current, selection, importSource, openNode, transact, status, onState }) {
+export function createGraphPanel({ api, checked, current, selection, openNode, undoStructure, transact, onState }) {
   const body = document.getElementById('graph-body');
   let request = 0;
   let target;
@@ -107,28 +92,20 @@ export function createGraphPanel({ api, checked, current, selection, importSourc
     const state = target.state;
     if (state === undefined) { body.append(el('p', 'Loading graph…')); return; }
     if (state instanceof Error) { body.append(el('p', state.message), button('Retry', () => refresh(true))); return; }
-    if (!state) {
-      body.append(el('p', 'Import a saved snapshot to start. Graph edits do not change the .tex file.'));
-      const source = importSource();
-      if (source) {
-        body.append(button('Import saved source', () => run(async () => {
-          const { state: imported } = await checked(api.import(target.path, source.revision));
-          update(target, imported);
-          status('Imported saved LaTeX into the manuscript graph.');
-        }), source.dirty));
-        if (source.dirty) body.append(el('p', 'Save the file before importing.'));
-      }
-      return;
-    }
-    if (state.stale) body.append(el('p', 'The saved .tex file differs from the imported snapshot. The graph still uses its own versions.', 'graph-note'));
+    if (state.stale) body.append(el('p', 'The saved .tex file differs from the registered snapshot. The graph still uses its own versions.', 'graph-note'));
     const doc = target;
-    const selected = selection() ?? state.modules.find(module => !module.parent_id).id;
+    const selected = selection();
     if (reveal) {
       const byId = new Map(state.modules.map(module => [module.id, module]));
       for (let parent = byId.get(selected)?.parent_id; parent; parent = byId.get(parent)?.parent_id) doc.collapsed.delete(parent);
     }
     const actions = el('div', undefined, 'graph-actions graph-map-toolbar');
     actions.append(button('Refresh graph', () => refresh(true)));
+    if (state.structureUndo) {
+      const undo = button('Undo Last Structure Change', () => run(() => undoStructure(doc)), state.structureUndo.blocked);
+      if (state.structureUndo.blocked) undo.title = 'Newer saved graph edits prevent undo.';
+      actions.append(undo);
+    }
     if (doc.collapsed.size) actions.append(button('Expand all', () => { doc.collapsed.clear(); render({ reveal: true }); }));
     body.append(actions);
     const { nodes, links, width, height } = layout(state, doc.collapsed);
@@ -162,9 +139,9 @@ export function createGraphPanel({ api, checked, current, selection, importSourc
       item.dataset.module = module.id;
       item.setAttribute('aria-pressed', String(module.id === selected));
       if (module.id === selected) selectedNode = { x, y };
-      const title = module.parent_id ? module.title : 'Manuscript';
+      const title = module.title;
       const active = state.versions.find(version => version.id === module.active_version_id)?.ordinal;
-      const caption = !module.parent_id ? 'Assembled LaTeX' : `${order.join('.')} · ${module.use_children ? 'Uses children' : `V${active} source`}`;
+      const caption = `${order.join('.')} · V${active} source`;
       item.setAttribute('aria-label', title);
       item.title = `${title} · ${caption}`;
       item.append(el('strong', title), el('small', caption));
@@ -184,7 +161,7 @@ export function createGraphPanel({ api, checked, current, selection, importSourc
       map.append(block);
     }
     viewport.append(map);
-    body.append(viewport, el('p', 'Branches show containment. Numbers show assembly order.', 'graph-note graph-legend'));
+    body.append(viewport, el('p', 'Assembly reads each block’s source, then its children in order.', 'graph-note graph-legend'));
     if (doc.mapScroll) [viewport.scrollLeft, viewport.scrollTop] = doc.mapScroll;
     if ((reveal || !doc.mapScroll) && selectedNode) {
       const left = selectedNode.x - NODE_WIDTH / 2, right = left + NODE_WIDTH;
@@ -218,5 +195,5 @@ export function createGraphPanel({ api, checked, current, selection, importSourc
     }
   }
 
-  return { refresh, update, setBusy: busy => { body.inert = busy; }, dirtyChanged: () => { if (target?.state === null) render(); } };
+  return { refresh, update, setBusy: busy => { body.inert = busy; } };
 }

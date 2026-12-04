@@ -1,6 +1,6 @@
 # AI integration scaffold
 
-This layout reserves space for the AI integration described in [`blueprint/object.md`](../../blueprint/object.md). No live provider is wired up. The existing offline graph panel (`app/ui/graph.mjs`) uses `app/project/` for SQLite storage, conservative LaTeX decomposition, and version history.
+This layout reserves space for the AI integration described in [`blueprint/object.md`](../../blueprint/object.md). No live provider is wired up. The offline graph panel (`app/ui/graph.mjs`) uses `app/project/` for SQLite storage, lossless manual splits, and version history.
 
 | Path | Planned responsibility |
 | --- | --- |

@@ -241,16 +241,27 @@ function graphAction(channel, action) {
   }));
 }
 handle('graph:state', (window, relative) => graphWindow(window, relative, (root, disk) => {
-  if (!graphStore && !existsSync(graphPath())) return { state: null };
   const store = graphs();
-  const project = store.find(root, relative);
-  return { state: project ? store.state(project, disk.revision) : null };
+  const project = store.find(root, relative) ?? store.import(root, relative, disk);
+  return { state: store.state(project, disk.revision) };
 }));
-handle('graph:import', (window, relative, revision) => graphWindow(window, relative, (root, disk) => {
-  if (revision !== disk.revision) throw new Error('The saved file changed on disk. Reopen it before importing.');
+handle('graph:split-file', (window, relative, revision, line) => graphWindow(window, relative, (root, disk) => {
   const store = graphs();
-  return { state: store.state(store.import(root, relative, disk), disk.revision) };
+  const { project, opened } = store.splitFile(root, relative, disk, revision, line);
+  return { state: store.state(project, disk.revision), opened };
 }));
+graphAction('split-module', (store, project, revision, module, version, line) => {
+  const opened = store.split(project, module, version, line);
+  return { state: store.state(project, revision), opened };
+});
+graphAction('merge-first', (store, project, revision, module, child, version) => {
+  const opened = store.mergeFirst(project, module, child, version);
+  return { state: store.state(project, revision), opened };
+});
+graphAction('undo-structure', (store, project, revision) => {
+  const opened = store.undoStructure(project);
+  return { state: store.state(project, revision), opened };
+});
 function graphAssembly(window, relative) {
   return graphWindow(window, relative, root => {
     const store = graphs();
@@ -271,11 +282,9 @@ handle('graph:export', async (window, relative) => {
   // Export only creates a new file. Even a confirmed existing path cannot replace the original.
   return workspace.createFile(destination.parent, destination.name, latex);
 });
-graphAction('version', (store, project, _rev, module, version) => ({ latex: store.version(project, module, version).latex }));
-graphAction('propose', (store, project, _rev, module, version) => ({ proposal: store.propose(project, module, version) }));
-graphAction('decompose', (store, project, revision, module, version) => {
-  store.decompose(project, module, version);
-  return { state: store.state(project, revision) };
+graphAction('version', (store, project, _rev, module, version) => {
+  store.visibleModule(project, module);
+  return { latex: store.version(project, module, version).latex };
 });
 graphAction('modify', (store, project, revision, module, version, latex) => {
   const nextVersion = store.modify(project, module, version, latex);
@@ -283,10 +292,6 @@ graphAction('modify', (store, project, revision, module, version, latex) => {
 });
 graphAction('activate', (store, project, revision, module, version) => {
   store.activate(project, module, version);
-  return { state: store.state(project, revision) };
-});
-graphAction('assembly-mode', (store, project, revision, module, enabled) => {
-  store.useChildren(project, module, enabled);
   return { state: store.state(project, revision) };
 });
 handle('workspace:reveal', async (_window, relative, folder) => {

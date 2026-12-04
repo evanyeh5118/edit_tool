@@ -38,12 +38,19 @@ The sandboxed compiler runs `latexmk` over one temporary `main.tex`, with shell 
 
 ## Manuscript graph
 
-Open a saved `.tex` file and select **Import saved source** in the right-hand **Manuscript graph** panel. The import is a separate local snapshot; graph operations do not change the ordinary `.tex` file. **Refresh graph** checks whether the saved file differs from that snapshot. Use the **Graph** toolbar button to hide or show the panel.
+Opening a saved `.tex` file registers a local manuscript graph or restores its existing graph. A new graph starts with one visible module containing the whole file. The manuscript is the hidden root, not a graph block. **Refresh graph** checks whether the saved file differs from the registered snapshot; it never replaces the graph from disk. Use the **Graph** toolbar button to hide or show the panel.
 
-- **Click a module block** to open or focus its center editor tab. Branches show containment, and numbers show assembly order. Collapse or expand the branches without changing the manuscript.
-- **Click Manuscript** to view the full, read-only assembly. To start splitting the underlying source, select **Open root source → Decompose…**. The offline scanner proposes child modules from recognized headings or paragraph breaks and may decline unfamiliar or ambiguous syntax. Saving the proposal retains the original; **Use child graph** explicitly switches assembly to the children. You can decompose individual modules the same way.
-- **Edit as new version** starts a module draft based on the selected version. **Review & save** compares the draft and saves it inactive. **Activate** is a separate choice and does not change the graph topology. A child graph is tied to its source version; activating another version switches that module back to source assembly.
+- **Click a module block** to open only that block's source. The full assembly reads each module's active source first, then its child subtrees in order. **View Assembled Manuscript** opens the complete read-only LaTeX separately.
+- **Edit as new version** starts a module draft; **Review & save** saves it inactive. Activating a version changes the module's own text, not its children. Versions created under earlier fragment boundaries are retained but are not selectable under new boundaries.
 - **Compile Manuscript** uses the assembled active source in the existing sandbox and opens an in-memory PDF tab. It does not change ordinary files. **Export .tex** writes the same assembly to a new `.tex` file inside the workspace and refuses to replace existing files. Both operations exclude unsaved drafts and inactive versions.
+
+### Manual split and merge
+
+Place the caret anywhere on the line where the lower piece should start and click **Split Before This Line**. The same module keeps the upper text. The lower text becomes its first child, ahead of any existing children. Repeat a split on the parent to add another child, or split a child to go deeper. You can start from the original file if its graph still consists of one matching source module. Otherwise, split from the relevant module tab. Splits use saved active source, not a draft.
+
+**Merge with First Child** appends the first child's own source to its parent, then promotes that child's children ahead of the remaining children. **Undo Last Structure Change** restores the latest split or merge unless a newer graph edit has been saved. Neither operation changes the assembled LaTeX or writes a `.tex` file. Individual pieces do not have to compile on their own.
+
+Older graphs are migrated to parent-first assembly with an exact-output check. Legacy branches and versions are retained in SQLite but are not shown as editable blocks in the new graph.
 
 Graph history lives in `manuscripts.sqlite` in LaTeX Desk’s macOS application-data directory. It is scoped to the workspace and saved document path and does not travel with the source folder. Rename a file or folder in LaTeX Desk to keep that association. These features work offline; no API key or provider account is required.
 
