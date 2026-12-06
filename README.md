@@ -45,11 +45,21 @@ Opening a saved `.tex` file that isn't designated as a material registers or res
 - Saved changes to the active tree sync to the original `.tex` immediately. Unsaved drafts and inactive versions do not change it, and identical bytes are not rewritten. If the file changed outside the app or the original tab has an unsaved draft, LaTeX Desk keeps both the saved graph changes and the existing file or draft, and shows **Sync pending**. **Refresh graph** checks again. **Sync Manuscript** can retry a safe write, but never overwrites an external revision. Review and reconcile outside edits before restoring the last synced file or making the active graph match disk.
 - **Compile Manuscript** reads the synchronized `.tex` in the existing sandbox and opens an in-memory PDF tab. If disk and the saved active tree disagree, it reports the sync conflict instead of compiling either version.
 
+### Build the manuscript from the graph
+
+1. Double-click empty canvas, or right-click and choose **New Module…**. A dashed block appears at that spot and opens for editing. Saving an unlinked block does not change the manuscript.
+2. Drag the new block’s **↗ connector** onto a target block, or click the connector and then the target. In the placement dialog, choose **Before** or **After** the target’s whole branch, or **As Child** at a specific position among its children. The dialog previews the resulting sibling order. Use the same connector on a linked block to move it and its descendants without losing any versions. The right-click and toolbar actions are also available.
+3. Confirm the placement to update the original `.tex` using the saved active versions. The app does not insert separators or move LaTeX commands. To insert body text into a one-module document, first use **Split Before This Line** at `\end{document}`, then link the new module **Before** the closing fragment. Use **Compile Manuscript** to rebuild the PDF.
+
+Drag any block to arrange the canvas; connectors follow their blocks. The positions are saved with the project and do not determine the `.tex` order. Click an existing wire to reveal its parent-side handle, then drag that handle onto another block to reconnect it. Middle-drag to pan, or focus the canvas and hold **Space** while dragging. Use the zoom buttons or **Control/Command + scroll** to zoom.
+
+**Undo Last Structure Change** restores the previous manuscript order or parent (or makes a newly linked module unlinked again) and syncs the restored text when safe. Linking, moving, and undo never overwrite an external revision or an unsaved manuscript draft. Unlinked modules are saved with the project and kept when you reset the manuscript graph.
+
 ### Manual split
 
 Place the caret anywhere on the line where the lower piece should start and click **Split Before This Line**. The same module keeps the upper text. The lower text becomes its first child, ahead of any existing children. Repeat a split on the parent to add another child, or split a child to go deeper. You can start from the original file before it is graph-managed. If that tab has edits, you can confirm using and syncing them as part of the initial split. Otherwise, split from the relevant module tab. If the module has unsaved edits or the selected version is inactive, the split dialog offers to save or activate it and continue.
 
-**Undo Last Structure Change** restores the previous structure unless a newer source or version change has been saved. Undo preserves the assembled LaTeX and does not rewrite the `.tex` file. Individual pieces do not have to compile on their own.
+**Undo Last Structure Change** restores the previous structure unless a newer source or version change has been saved in the manuscript tree. Undoing a split or reset preserves the assembled LaTeX and does not rewrite the `.tex` file. Individual pieces do not have to compile on their own.
 
 **Reset Graph** replaces the current tree with one module containing the same assembled LaTeX. It does not reload the original `.tex` or write a file. The previous tree is recoverable with **Undo Last Structure Change** until a newer graph edit is saved.
 
