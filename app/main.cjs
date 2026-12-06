@@ -349,6 +349,12 @@ handle('graph:split-file', (window, relative, held, revision, line, edited) => g
 graphMutation('split-module', (store, project, module, version, line, approved) => ({ opened: store.split(project, module, version, line, approved) }));
 graphMutation('rename-module', (store, project, module, name) => store.renameModule(project, module, name));
 graphMutation('rename-version', (store, project, module, version, name) => store.renameVersion(project, module, version, name));
+graphMutation('create-module', (store, project, name, point) => ({ opened: store.createModule(project, name, point) }));
+handle('graph:position-modules', (window, relative, positions) => graphWindow(window, relative, store => {
+  store.positionModules(store.requireProject(PROJECT_SCOPE, relative), positions);
+  return {};
+}, true));
+graphMutation('place-module', (store, project, module, placement) => ({ opened: store.placeModule(project, module, placement) }));
 graphMutation('reset', (store, project) => ({ opened: store.resetGraph(project) }));
 graphMutation('undo-structure', (store, project) => ({ opened: store.undoStructure(project) }));
 handle('graph:version', (window, relative, module, version) => graphWindow(window, relative, store => {

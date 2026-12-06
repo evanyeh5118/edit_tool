@@ -44,8 +44,13 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); o
 .graph-note { color: var(--muted); font-size: 0.9rem; }
 .graph-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; margin-block: 0.5rem; }
 .graph-viewport { max-height: min(62vh, 550px); min-height: 120px; overflow: auto; border: 1px solid var(--line); border-radius: 9px; background: radial-gradient(circle, var(--line) 1px, transparent 1.15px) 2px 2px / 16px 16px, var(--paper); }
-.graph-map { position: relative; margin-inline: auto; }
-.graph-wires { position: absolute; inset: 0; pointer-events: none; }
+.graph-surface { position: relative; overflow: clip; }
+.graph-map { position: relative; transform-origin: top left; }
+.graph-panning, .graph-panning * { cursor: grabbing !important; }
+.graph-block.graph-dragging, .graph-block.graph-dragging .graph-node { cursor: grabbing; z-index: 4; }
+.graph-viewport, .graph-block { user-select: none; }
+.graph-wires, .graph-wire-hits { position: absolute; inset: 0; pointer-events: none; }
+.graph-wire-hit { fill: none; stroke: transparent; stroke-width: 13; pointer-events: stroke; cursor: pointer; }
 .graph-wires path { fill: none; stroke: var(--muted); stroke-width: 1.5; }
 .graph-wires .graph-wire-selected { stroke: var(--blue); stroke-width: 2; }
 .graph-block { position: absolute; width: 126px; height: 62px; }
@@ -55,6 +60,23 @@ button:focus-visible, textarea:focus-visible { outline: 2px solid var(--blue); o
 #graph-body .graph-root { border-color: var(--blue); text-align: center; }
 #graph-body .graph-node[aria-pressed='true'], .graph-editor-controls button[aria-pressed='true'] { border-color: var(--blue); box-shadow: inset 0 0 0 1px var(--blue); background: var(--paper); }
 .graph-branch-toggle { position: absolute; bottom: -7px; right: -7px; border-radius: 50%; width: 22px; height: 22px; padding: 0; background: var(--paper); font-weight: 700; }
+.graph-link-hint { margin-block: 0.4rem; }
+.graph-unlinked-layer { position: absolute; inset: 0; pointer-events: none; }
+.graph-unlinked-layer .graph-block { pointer-events: auto; }
+#graph-body .graph-wire-end { z-index: 5; right: auto; width: 18px; height: 18px; transform: translate(-50%, -50%); background: var(--blue); box-shadow: inset 0 0 0 3px var(--paper); }
+#graph-body .graph-node-unlinked { border-style: dashed; }
+#graph-body .graph-connector { position: absolute; top: calc(50% - 13px); right: -9px; width: 26px; height: 26px; display: grid; place-items: center; padding: 0; border-radius: 50%; border-color: var(--blue); background: var(--paper); color: var(--blue); cursor: grab; touch-action: none; user-select: none; font-weight: 700; }
+#graph-body .graph-connector:active { cursor: grabbing; }
+#graph-body .graph-connector[aria-pressed='true'] { color: white; background: var(--blue); }
+#graph-body .graph-node.graph-target-ready { outline: 1px dashed var(--blue); outline-offset: 3px; cursor: crosshair; }
+#graph-body .graph-node.graph-target-hover { outline: 2px solid var(--blue); outline-offset: 3px; }
+.graph-connection-preview { stroke: var(--blue); stroke-width: 2; stroke-dasharray: 4 3; }
+.graph-popup { position: fixed; inset: auto; margin: 0; padding: 0.35rem; border: 1px solid var(--line); border-radius: 8px; background: var(--background); color: inherit; box-shadow: 0 2px 8px #0003; }
+.graph-popup button { display: block; width: 100%; text-align: left; }
+.graph-popup button + button { margin-top: 0.25rem; }
+.graph-field { display: grid; gap: 0.3rem; margin-block: 0.65rem; }
+.graph-field[hidden] { display: none; }
+.graph-field :is(input, select) { width: 100%; font: inherit; }
 .graph-legend { margin-bottom: 0; }
 .graph-editor-controls { padding: 0.55rem 0.85rem; border-bottom: 1px solid var(--line); background: var(--background); }
 .graph-editor-controls p { margin: 0.35rem 0; }

@@ -41,7 +41,7 @@ const show = (id, yes) => { get(id).hidden = !yes; };
 const graph = createGraphPanel({ api: api.graph, checked, current: currentGraph,
   selection: () => active?.kind === 'tex' ? currentGraph()?.state?.rootId : active?.moduleId,
   openNode: (doc, module) => module.id === doc.state.rootId ? openManuscript(doc) : openModule(doc, module),
-  resetGraph, undoStructure, syncManuscript, hasOriginalDraft: doc => dirty(originalTab(doc)),
+  createGraphModule, placeGraphModule, resetGraph, undoStructure, syncManuscript, hasOriginalDraft: doc => dirty(originalTab(doc)),
   onState: reflectManuscript,
   transact, status });
 
@@ -72,7 +72,8 @@ function controls() {
   source.disabled = !sourceTab(active);
   get('save').disabled = switching || !(active?.kind === 'tex' && !managedFile || (active?.kind === 'module' && dirty(active)));
   get('save').textContent = active?.kind === 'module' ? 'Save version' : 'Save';
-  show('split-line', (active?.kind === 'tex' && !!active.path && !active.material && !managedFile) || active?.kind === 'module');
+  show('split-line', (active?.kind === 'tex' && !!active.path && !active.material && !managedFile) ||
+    (active?.kind === 'module' && !doc?.state?.modules?.find(item => item.id === active.moduleId)?.unlinked));
   get('split-line').disabled = switching;
   show('view-manuscript', !!active?.graphSource);
   get('view-manuscript').disabled = switching;
@@ -274,7 +275,7 @@ const originalBuffer = latex => normalized(latex.replace(/^\ufeff/, ''));
 
 async function openModule(doc, module) {
   let tab = tabs.find(item => item.kind === 'module' && item.graphSource === doc && item.moduleId === module.id);
-  if (!tab || (!dirty(tab) && !doc.state?.managed)) {
+  if (!tab || (!dirty(tab) && !doc.state?.managed && !module.unlinked)) {
     const { latex } = await checked(api.graph.version(doc.path, module.id, module.active_version_id));
     const buffer = normalized(latex);
     const saved = { version: module.active_version_id, latex, buffer, baseline: buffer };
@@ -294,6 +295,7 @@ function moduleTrail(tab) {
   const modules = doc.state?.modules;
   const byId = new Map((modules ?? []).map(item => [item.id, item]));
   const labels = [];
+  if (byId.get(tab.moduleId)?.unlinked) return [doc.path, 'Unlinked Modules', tab.name].join(' / ');
   for (let item = byId.get(tab.moduleId); item?.parent_id; item = byId.get(item.parent_id)) {
     labels.unshift(`${item.position + 1} ${item.title}`);
   }
@@ -326,6 +328,7 @@ function reflectManuscript(doc) {
     sourceState();
   }
   if (active === tab) { sourceState(); controls(); }
+  else if (active?.graphSource === doc) controls();
 }
 
 async function openManuscript(doc) {
@@ -394,7 +397,7 @@ async function splitAtCaret() {
   const changed = dirty(tab);
   let result, message;
   if (tab.kind === 'tex') {
-    if (doc.state?.managed || (doc.state?.modules && (doc.state.stale || doc.state.modules.length !== 1))) {
+    if (doc.state?.managed || (doc.state?.modules && (doc.state.stale || doc.state.modules.filter(item => !item.unlinked).length !== 1))) {
       throw new Error('Open the relevant module in the graph to split it; the original file no longer maps to a single module.');
     }
     if (changed && !await review('Split the edited text?',
@@ -425,8 +428,20 @@ async function splitAtCaret() {
   await finishStructure(doc, result, message ?? `Split before line ${line}. The assembled LaTeX is unchanged.`);
 }
 
+async function createGraphModule(doc, name, point) {
+  const result = await graphWrite(doc, 'createModule', name, point);
+  await finishStructure(doc, result, 'Created an unlinked module. It is not part of the manuscript yet.');
+}
+
+async function placeGraphModule(doc, module, placement) {
+  const result = await graphWrite(doc, 'placeModule', module.id, placement);
+  await finishStructure(doc, result, result.state.sync?.status === 'pending'
+    ? 'Placement saved. Manuscript sync is pending.'
+    : module.unlinked ? 'Module linked to the manuscript.' : 'Module placement saved.');
+}
+
 async function resetGraph(doc) {
-  ensureNoDrafts(doc, doc.state.modules.map(module => module.id));
+  ensureNoDrafts(doc, doc.state.modules.filter(module => !module.unlinked).map(module => module.id));
   const confirmed = await review('Reset manuscript graph?',
     el('p', 'This replaces the current graph with one module containing the same assembled LaTeX. The original .tex file will not change. You can undo the reset until you save a newer graph edit.'), 'Reset Graph');
   if (!confirmed) return;
@@ -437,8 +452,11 @@ async function resetGraph(doc) {
 
 async function undoStructure(doc) {
   ensureNoDrafts(doc, doc.state.structureUndo.affected);
+  const placement = doc.state.structureUndo.kind === 'placement';
   const result = await graphWrite(doc, 'undoStructure');
-  await finishStructure(doc, result, 'Undid the last structure change. The assembled LaTeX is unchanged.');
+  await finishStructure(doc, result, placement
+    ? (result.state.sync?.status === 'pending' ? 'Undid the placement. Manuscript sync is pending.' : 'Undid the placement and restored the previous manuscript text.')
+    : 'Undid the last structure change. The assembled LaTeX is unchanged.');
 }
 
 function editedLatex(tab) {
@@ -519,14 +537,14 @@ async function renameGraphItem(tab, module, version, name) {
 async function deleteVersion(tab, module, viewed, versions) {
   const doc = tab.graphSource, last = versions.length === 1;
   let detail = last
-    ? 'This is the only version. Delete the module and its text from the manuscript? Any children will stay in the graph.'
+    ? (module.unlinked ? 'This is the only version. Delete this unlinked module?' : 'This is the only version. Delete the module and its text from the manuscript? Any children will stay in the graph.')
     : `Delete ${versionLabel(viewed)}?${tab.version === module.active_version_id ? ' The newest remaining version will become active.' : ''}`;
   if (dirty(tab)) detail += ' Unsaved edits in this version will be discarded.';
   if (!await review(last ? 'Delete module?' : 'Delete version?', el('p', detail), last ? 'Delete Module' : 'Delete Version')) return;
   const result = await graphWrite(doc, 'deleteVersion', tab.moduleId, tab.version, last);
   if (last) {
     tab.buffer = tab.baseline;
-    await finishStructure(doc, result, 'Module deleted. Its children remain in the manuscript.');
+    await finishStructure(doc, result, module.unlinked ? 'Unlinked module deleted.' : 'Module deleted. Its children remain in the manuscript.');
   } else {
     setGraphState(doc, result.state);
     await selectVersion(tab, result.version);
@@ -581,7 +599,9 @@ function graphEditorControls() {
     showEditingState(tab);
     status(`Activated ${versionLabel(viewed)}.`);
   })));
-  const message = el('p', 'Click the module name or the selected version to rename it. Only the saved active version contributes to the manuscript.', 'graph-note');
+  const message = el('p', module.unlinked
+    ? 'This module is not part of the manuscript. Link it from the graph to include its saved active version.'
+    : 'Click the module name or the selected version to rename it. Only the saved active version contributes to the manuscript.', 'graph-note');
   area.append(el('div', moduleTrail(tab), 'graph-note graph-breadcrumb'), row, actions, message);
 }
 
