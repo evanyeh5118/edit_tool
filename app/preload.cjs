@@ -26,7 +26,7 @@ contextBridge.exposeInMainWorld('latexDesk', {
   readSource: relative => ipcRenderer.invoke('workspace:read', relative),
   selectSource: relative => ipcRenderer.invoke('workspace:select-source', relative),
   readPdf: relative => ipcRenderer.invoke('workspace:read-pdf', relative),
-  newFile: (parent, name, source) => ipcRenderer.invoke('workspace:new-file', parent, name, source),
+  newFile: (parent, name, source, material) => ipcRenderer.invoke('workspace:new-file', parent, name, source, material),
   newFolder: (parent, name) => ipcRenderer.invoke('workspace:new-folder', parent, name),
   save: (relative, source, revision) => ipcRenderer.invoke('workspace:save', relative, source, revision),
   saveAs: (source, relative, revision) => ipcRenderer.invoke('workspace:save-as', source, relative, revision),

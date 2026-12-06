@@ -39,7 +39,7 @@ class GraphStore {
       this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1500;');
       this.transaction(() => {
         const { user_version: version } = this.get('PRAGMA user_version');
-        if (version < 0 || version > 6) throw new Error('This manuscript database requires another version of LaTeX Desk.');
+        if (version < 0 || version > 7) throw new Error('This manuscript database requires another version of LaTeX Desk.');
         if (version === 0) this.db.exec(readFileSync(path.join(__dirname, 'schema.sql'), 'utf8'));
         if (version < 2) this.db.exec(readFileSync(path.join(__dirname, 'migrate-2.sql'), 'utf8'));
         if (version < 3) this.db.exec(readFileSync(path.join(__dirname, 'migrate-3.sql'), 'utf8'));
@@ -60,6 +60,7 @@ class GraphStore {
           }
         }
         if (version < 6) this.db.exec(readFileSync(path.join(__dirname, 'migrate-6.sql'), 'utf8'));
+        if (version < 7) this.db.exec(readFileSync(path.join(__dirname, 'migrate-7.sql'), 'utf8'));
       });
     } catch (error) { this.close(); throw error; }
   }
@@ -88,6 +89,39 @@ class GraphStore {
     return project;
   }
 
+  hasMaterial(file) {
+    return !!this.get('SELECT 1 FROM materials WHERE file = ?', file);
+  }
+
+  addMaterial(file) {
+    this.run('INSERT OR IGNORE INTO materials (file) VALUES (?)', file);
+  }
+
+  get initialized() {
+    return !!this.get("SELECT 1 FROM project_settings WHERE key = 'initialized'");
+  }
+
+  initializeProject(scope, legacy, root) {
+    this.transaction(() => {
+      if (this.initialized) return;
+      if (legacy) {
+        // Module and version rows reference one another. Validate the complete copy at commit.
+        this.db.exec('PRAGMA defer_foreign_keys = ON');
+        const copy = (table, query, ...params) => {
+          const columns = this.all(`PRAGMA table_info(${table})`).map(column => column.name);
+          const insert = this.db.prepare(`INSERT INTO ${table} (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
+          for (const row of legacy.db.prepare(query).iterate(...params)) insert.run(...columns.map(column => row[column]));
+        };
+        copy('manuscripts', 'SELECT id, ? AS workspace, file, source_revision, synced_revision, managed FROM manuscripts WHERE workspace = ?', scope, root);
+        copy('modules', 'SELECT m.* FROM modules m JOIN manuscripts p ON p.id = m.manuscript_id WHERE p.workspace = ?', root);
+        copy('versions', `SELECT v.* FROM versions v JOIN modules m ON m.id = v.module_id
+          JOIN manuscripts p ON p.id = m.manuscript_id WHERE p.workspace = ?`, root);
+        copy('structure_undo', 'SELECT u.* FROM structure_undo u JOIN manuscripts p ON p.id = u.manuscript_id WHERE p.workspace = ?', root);
+      }
+      this.run("INSERT INTO project_settings VALUES ('initialized', '1')");
+    });
+  }
+
   // Preflight before touching the filesystem. If an old project already owns a
   // destination path, never merge its history into the renamed document.
   renamePlan(workspace, from, to, folder) {
@@ -95,16 +129,22 @@ class GraphStore {
     const rows = folder
       ? this.all('SELECT id, file FROM manuscripts WHERE workspace = ? AND substr(file, 1, ?) = ?', workspace, Array.from(from).length + 1, `${from}/`)
       : this.all('SELECT id, file FROM manuscripts WHERE workspace = ? AND file = ?', workspace, from);
-    return rows.map(row => {
+    const materials = folder
+      ? this.all('SELECT file FROM materials WHERE substr(file, 1, ?) = ?', Array.from(from).length + 1, `${from}/`)
+      : this.all('SELECT file FROM materials WHERE file = ?', from);
+    return [...rows, ...materials].map(row => {
       const file = to + row.file.slice(from.length);
-      if (this.find(workspace, file)) throw new Error('A manuscript graph already uses a destination path. Choose another name.');
-      return { id: row.id, file };
+      if (this.find(workspace, file) || this.hasMaterial(file)) throw new Error('A project entry already uses a destination path. Choose another name.');
+      return row.id ? { id: row.id, file } : { material: row.file, file };
     });
   }
 
   applyRename(plan) {
     if (plan.length) this.transaction(() => {
-      for (const { id: project, file } of plan) this.run('UPDATE manuscripts SET file = ? WHERE id = ?', file, project);
+      for (const { id: project, file, material } of plan) {
+        if (material) this.run('UPDATE materials SET file = ? WHERE file = ?', file, material);
+        else this.run('UPDATE manuscripts SET file = ? WHERE id = ?', file, project);
+      }
     });
   }
 

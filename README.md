@@ -10,7 +10,7 @@ Right-click (or Control-click) in the Files sidebar:
 | Subfolder | New File, New Folder, Rename, Reveal in Finder |
 | `.tex` or `.pdf` file | Open, Rename, Reveal in Finder |
 
-New items go inside the clicked folder. Renaming a folder updates open tabs without losing their unsaved edits. The **File** menu remains available; its create commands use the folder last selected by clicking a folder name or the workspace root.
+New items go inside the clicked folder. **New Material…** creates a `.tex` file you can edit and save as reference material. It has no manuscript graph, is not a compile target, and is never added to a manuscript automatically. Renaming a folder updates open tabs without losing their unsaved edits. The **File** menu remains available; its create commands use the folder last selected by clicking a folder name or the workspace root.
 
 On launch, LaTeX Desk reopens the last workspace and active `.tex` file from disk. If the file is missing, it opens the workspace without a selection; if the folder is unavailable, it starts with the scratch document. Other open tabs and unsaved buffers are not restored. The workspace location is stored in `workspace.json` in LaTeX Desk’s macOS application-data directory.
 
@@ -38,7 +38,7 @@ The sandboxed compiler runs `latexmk` over one temporary `main.tex`, with shell 
 
 ## Manuscript graph
 
-Opening a saved `.tex` file registers or restores a local manuscript graph. A new graph starts with one module containing the whole file, and the original tab stays editable until you split the manuscript or edit its graph. After that, the original tab is read-only and the graph controls its contents. The **Manuscript** root and **View Manuscript** open or focus that same `.tex` tab; there is no separate assembled tab or file. Use the **Graph** toolbar button to show or hide the panel.
+Opening a saved `.tex` file that isn't designated as a material registers or restores a local manuscript graph. A new graph starts with one module containing the whole file, and the original tab stays editable until you split the manuscript or edit its graph. After that, the original tab is read-only and the graph controls its contents. The **Manuscript** root and **View Manuscript** open or focus that same `.tex` tab; there is no separate assembled tab or file. Use the **Graph** toolbar button to show or hide the panel.
 
 - **Click a module block** to edit its source. Only modules reachable from the Manuscript root contribute. Each module's active version comes before its children, in graph order. Collapsing a branch does not exclude it.
 - Click the module name at the top of its editor, or click the selected version's label, to rename it in place. Press **Enter** to save or **Escape** to cancel. Renaming doesn't change the text or the active version. **Save version** updates the selected version. **Add New Version** saves a separate inactive version. **Delete** removes the selected version and activates the newest remaining version if needed. Deleting the last version asks before removing the module; its children stay in the manuscript. Versions from earlier fragment boundaries remain archived.
@@ -55,7 +55,11 @@ Place the caret anywhere on the line where the lower piece should start and clic
 
 Older graphs retain their saved versions. Opening an upgraded graph never rewrites the original `.tex`. If the graph and file already match, the app records that revision. If the graph differs and the file still matches its registration snapshot, confirm the first write with **Sync Manuscript**. An externally changed file stays untouched.
 
-Graph history lives in `manuscripts.sqlite` in LaTeX Desk’s macOS application-data directory. It is scoped to the workspace and saved document path and does not travel with the source folder. Rename a file or folder in LaTeX Desk to keep that association. These features work offline; no API key or provider account is required.
+### Project storage and backups
+
+The folder you choose with **Open Folder…** is the project root. Graphs, versions, sync state, and material roles are stored in `.latexdesk/project.sqlite` inside that folder. Existing source files are not moved. Project entries use relative paths, so you can move the whole folder and reopen it in LaTeX Desk. Rename individual files and subfolders from within the app so their associations stay intact. To back up a project, close it and copy the whole folder, including the hidden `.latexdesk` directory.
+
+When you reopen a workspace from an older app version, LaTeX Desk copies only that workspace’s graphs into its project database and leaves the original global `manuscripts.sqlite` intact. Reopen legacy workspaces at their original paths before moving them so the app can find their history. Only the last-open location is kept in app-wide `workspace.json`. These features work offline; no API key or provider account is required.
 
 ## Starting point and archive
 

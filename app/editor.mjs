@@ -47,7 +47,7 @@ const graph = createGraphPanel({ api: api.graph, checked, current: currentGraph,
 
 function currentGraph() {
   if (active?.graphSource) return active.graphSource;
-  if (active?.kind !== 'tex' || !active.path) return;
+  if (active?.kind !== 'tex' || !active.path || active.material) return;
   if (!graphDocs.has(active.path)) graphDocs.set(active.path, { path: active.path, name: active.name, collapsed: new Set() });
   return graphDocs.get(active.path);
 }
@@ -72,13 +72,13 @@ function controls() {
   source.disabled = !sourceTab(active);
   get('save').disabled = switching || !(active?.kind === 'tex' && !managedFile || (active?.kind === 'module' && dirty(active)));
   get('save').textContent = active?.kind === 'module' ? 'Save version' : 'Save';
-  show('split-line', (active?.kind === 'tex' && !!active.path && !managedFile) || active?.kind === 'module');
+  show('split-line', (active?.kind === 'tex' && !!active.path && !active.material && !managedFile) || active?.kind === 'module');
   get('split-line').disabled = switching;
   show('view-manuscript', !!active?.graphSource);
   get('view-manuscript').disabled = switching;
   get('compile-label').textContent = graphMode ? 'Compile Manuscript' : 'Compile PDF';
-  get('compile').title = graphMode ? 'Compile Manuscript (⌘↵)' : 'Compile PDF (⌘↵)';
-  get('compile').disabled = busy || switching || (!graphMode && active?.kind !== 'tex');
+  get('compile').title = active?.material ? 'Materials are not compiled' : graphMode ? 'Compile Manuscript (⌘↵)' : 'Compile PDF (⌘↵)';
+  get('compile').disabled = busy || switching || !!active?.material || (!graphMode && active?.kind !== 'tex');
   const anyDirty = tabs.some(dirty);
   if (anyDirty !== lastDirty) {
     lastDirty = anyDirty;
@@ -92,6 +92,7 @@ function sourceState() {
   const syncPending = doc?.state?.sync?.status === 'pending';
   get('source-state').textContent = active.kind === 'module'
     ? `${dirty(active) ? 'Version · not saved' : 'Saved version'}${syncPending ? ' · Manuscript sync pending' : ''}`
+    : active.material ? (dirty(active) ? 'Material · not saved' : 'Material · not compiled')
     : doc?.state?.managed ? (dirty(active) ? 'Unsaved edits kept' : doc.state.sync?.status === 'synced' ? 'Synced from graph' : 'Sync pending')
     : dirty(active) ? 'Modified · not saved' : active.path ? 'On disk' : 'Scratch · not saved';
   show('errors', !!active.error);
@@ -208,10 +209,10 @@ async function activate(tab, remember = false) {
   if (remember && tab?.path && tab.kind === 'tex') await checked(api.selectSource(tab.path));
 }
 
-function textTab({ path, name, source: text, revision }) {
+function textTab({ path, name, source: text, revision, material = false }) {
   // Match textarea line-ending normalization so loading a file never marks it dirty.
   const buffer = originalBuffer(text);
-  return { id: ++serial, kind: 'tex', path, name, buffer, baseline: buffer, revision };
+  return { id: ++serial, kind: 'tex', path, name, buffer, baseline: buffer, revision, material };
 }
 
 async function openEntry(entry) {
@@ -696,7 +697,7 @@ async function saveTab(tab, copy = false) {
     const entry = await checked(api.saveAs(tab.buffer, tab.path, tab.revision));
     if (!entry.path) return false;
     if (entry.workspaceName) setWorkspace(entry.workspaceName);
-    Object.assign(tab, { path: entry.path, name: entry.name, revision: entry.revision });
+    Object.assign(tab, { path: entry.path, name: entry.name, revision: entry.revision, material: entry.material ?? tab.material });
     if (tab === active) {
       selectFolder(parentOf(tab.path));
       get('source-name').textContent = tab.name;
@@ -731,16 +732,18 @@ function askName(title, initial = '', actionLabel = 'Rename') {
   });
 }
 
-function newEntry(folder, parent = activeFolder) {
+function newEntry(folder, parent = activeFolder, material = false) {
   if (!folderName) { status('Open a workspace folder first.'); return; }
   void transact(async () => {
-    const name = await askName(folder ? 'New Folder' : 'New LaTeX File', '', folder ? 'Create Folder' : 'Create File');
+    const name = await askName(folder ? 'New Folder' : material ? 'New Material' : 'New LaTeX File', '',
+      folder ? 'Create Folder' : material ? 'Create Material' : 'Create File');
     if (!name) return;
-    const entry = await checked(folder ? api.newFolder(parent, name) : api.newFile(parent, name, STARTER));
+    const text = material ? '' : STARTER;
+    const entry = await checked(folder ? api.newFolder(parent, name) : api.newFile(parent, name, text, material));
     for (let current = parent; current; current = parentOf(current)) expanded.add(current);
     if (folder) selectFolder(entry.path);
     else {
-      const tab = textTab({ ...entry, source: STARTER });
+      const tab = textTab({ ...entry, source: text });
       tabs.push(tab);
       await activate(tab);
     }
@@ -820,6 +823,7 @@ function attachItemMenu(node, entry) {
       const { action } = await checked(api.itemMenu(entry.kind));
       if (epoch !== folderEpoch || switching) return;
       if (action === 'new-file') newEntry(false, entry.path);
+      if (action === 'new-material') newEntry(false, entry.path, true);
       if (action === 'new-folder') newEntry(true, entry.path);
       if (action === 'open') void transact(() => openEntry(entry));
       if (action === 'rename') renameItem(entry);
@@ -974,6 +978,7 @@ async function compileGraph(doc) {
 
 async function compileDocument() {
   if (busy || switching || active?.kind !== 'tex') return;
+  if (active.material) { status('Materials are not compiled.'); return; }
   if (!active.path) { status('Save the LaTeX document before compiling.'); return; }
   const tab = active;
   const { path, buffer } = tab;
@@ -1013,6 +1018,7 @@ const commands = {
     if (await allowLeaving([...tabs])) await showWorkspace(await checked(api.openFolder()));
   }),
   'new-file': () => newEntry(false),
+  'new-material': () => newEntry(false, activeFolder, true),
   'new-folder': () => newEntry(true),
   save: () => void transact(() => saveTab(active)),
   'save-as': () => void transact(() => saveTab(active, true)),

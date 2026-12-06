@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { access, mkdtemp, mkdir, readFile, readdir, rm, stat, writeFile } = require('node:fs/promises');
+const { access, mkdtemp, mkdir, readFile, readdir, rename, rm, stat, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { _electron } = require('playwright');
 const path = require('node:path');
@@ -154,7 +154,7 @@ test('registers, versions and previews a local manuscript graph', { timeout: 90_
   assert.equal(await manuscript('paper.tex').inputValue(), source.replace('First paragraph.', 'Tweaked paragraph.'));
   assert.equal(await readFile(onDisk, 'utf8'), await manuscript('paper.tex').inputValue());
   assert.equal(await page.getByRole('tab', { name: /Assembled/ }).count(), 0);
-  assert.deepEqual((await readdir(root)).sort(), ['paper.pdf', 'paper.tex']);
+  assert.deepEqual((await readdir(root)).sort(), ['.latexdesk', 'paper.pdf', 'paper.tex']);
   await node('paper').click();
   await edit.fill(draft);
   await page.getByRole('button', { name: 'Save version', exact: true }).click();
@@ -266,7 +266,7 @@ test('splits and resets the rooted graph without changing manuscript bytes', { t
   assert.equal(await node('Part 2', '1.1').getAttribute('aria-pressed'), 'true');
   assert.equal(await editor.inputValue(), 'Fourth δ\n');
   assert.equal(await node('Manuscript').count(), 1);
-  assert.deepEqual(await readdir(root), ['manual.tex']);
+  assert.deepEqual((await readdir(root)).sort(), ['.latexdesk', 'manual.tex']);
 
   await node('manual').click();
   await caret('Second β', 2);
@@ -302,7 +302,7 @@ test('splits and resets the rooted graph without changing manuscript bytes', { t
   assert.equal(await graph.locator('.graph-wires path').count(), 4);
   await node('Manuscript').click();
   assert.equal((await editor.inputValue()).replace(/^\ufeff/, ''), saved.replace(/^\ufeff/, ''));
-  assert.deepEqual(await readdir(root), ['manual.tex']);
+  assert.deepEqual((await readdir(root)).sort(), ['.latexdesk', 'manual.tex']);
   assert.equal(await readFile(filename, 'utf8'), original);
 
   const after = await stat(filename);
@@ -377,10 +377,13 @@ test('upgrades a divergent graph without writing until the first sync is approve
   const [module] = store.state(project, revision).modules;
   const graphText = ONE_PAGE.replace('First page.', 'Legacy graph edit.');
   store.saveVersion(project, module.id, module.active_version_id, ONE_PAGE, graphText);
+  store.import(path.join(base, 'Other Project'), 'unrelated.tex', { revision, source: ONE_PAGE });
   store.close();
   const legacy = new DatabaseSync(database);
-  legacy.exec('ALTER TABLE versions DROP COLUMN label; ALTER TABLE manuscripts DROP COLUMN synced_revision; ALTER TABLE manuscripts DROP COLUMN managed; PRAGMA user_version = 4;');
+  legacy.exec(`DROP TABLE materials; DROP TABLE project_settings; ALTER TABLE versions DROP COLUMN label;
+    ALTER TABLE manuscripts DROP COLUMN synced_revision; ALTER TABLE manuscripts DROP COLUMN managed; PRAGMA user_version = 4;`);
   legacy.close();
+  const originalDatabase = await readFile(database);
 
   const electron = await launch(profile);
   t.after(() => electron.close());
@@ -404,6 +407,10 @@ test('upgrades a divergent graph without writing until the first sync is approve
   await panel.getByText('Synced to the original .tex file.').waitFor();
   assert.equal(await readFile(filename, 'utf8'), graphText);
   assert.equal(await page.locator('#source').inputValue(), graphText);
+  const local = new DatabaseSync(path.join(root, '.latexdesk', 'project.sqlite'), { readOnly: true });
+  assert.deepEqual(local.prepare('SELECT workspace, file FROM manuscripts').all().map(row => [row.workspace, row.file]), [['.', 'legacy.tex']]);
+  local.close();
+  assert.deepEqual(await readFile(database), originalDatabase);
 });
 
 test('renames modules and individual versions without saving or changing manuscript text', { timeout: 45_000 }, async t => {
@@ -462,6 +469,58 @@ test('renames modules and individual versions without saving or changing manuscr
   assert.equal(await page.locator('#source').inputValue(), ONE_PAGE);
 });
 
+test('keeps graph history and non-compiling materials with a moved project', { timeout: 45_000 }, async t => {
+  const base = await fixture(t, 'portable-project');
+  const original = path.join(base, 'Research');
+  const moved = path.join(base, 'Moved Research');
+  await mkdir(original);
+  await writeFile(path.join(original, 'paper.tex'), ONE_PAGE);
+  let electron = await launch();
+  t.after(() => electron.close());
+  let page = await openFolder(electron, original);
+  const graph = () => page.getByRole('complementary', { name: 'Manuscript graph' });
+  await page.getByRole('button', { name: 'paper.tex', exact: true }).click();
+  await graph().getByRole('button', { name: 'paper', exact: true }).click();
+  const version = ONE_PAGE.replace('First page.', 'Portable draft.');
+  await page.locator('#source').fill(version);
+  await page.getByRole('button', { name: 'Add New Version' }).click();
+  await page.getByRole('button', { name: 'V2', exact: true }).waitFor();
+
+  await fileMenu(electron, 'New Material…');
+  const dialog = page.getByRole('dialog', { name: 'New Material' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('notes');
+  await dialog.getByRole('button', { name: 'Create Material' }).click();
+  await tab(page, 'notes.tex').waitFor();
+  assert.equal(await page.locator('#compile').isDisabled(), true);
+  await page.locator('#source').fill('Literature notes.');
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+  await page.getByText('Saved notes.tex', { exact: true }).waitFor();
+  await fileMenu(electron, 'Rename File…');
+  await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill('background');
+  await page.getByRole('dialog').getByRole('button', { name: 'Rename', exact: true }).click();
+  await page.getByText('Renamed to background.tex', { exact: true }).waitFor();
+  await electron.close();
+  await rename(original, moved);
+
+  electron = await launch();
+  page = await openFolder(electron, moved);
+  await page.getByRole('button', { name: 'background.tex', exact: true }).click();
+  await page.getByText('Material · not compiled').waitFor();
+  assert.equal(await page.locator('#source').inputValue(), 'Literature notes.');
+  assert.equal(await page.locator('#compile').isDisabled(), true);
+  const checks = await page.evaluate(async () => [
+    await window.latexDesk.graph.state('background.tex'),
+    await window.latexDesk.compile('background.tex', ''),
+  ]);
+  assert.match(checks[0].error, /not manuscripts/);
+  assert.match(checks[1].error, /not compile targets/);
+  await page.getByRole('button', { name: 'paper.tex', exact: true }).click();
+  await graph().getByRole('button', { name: 'paper', exact: true }).click();
+  await page.getByRole('button', { name: 'V2', exact: true }).click();
+  assert.equal(await page.locator('#source').inputValue(), version);
+  assert.equal(await readFile(path.join(moved, 'paper.tex'), 'utf8'), ONE_PAGE);
+});
+
 test('native sidebar menus target root, folders, and inactive files correctly', { timeout: 45_000 }, async t => {
   const root = await fixture(t, 'item-menu');
   await mkdir(path.join(root, 'Drafts'));
@@ -496,8 +555,8 @@ test('native sidebar menus target root, folders, and inactive files correctly', 
     await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).fill(name);
     await page.getByRole('dialog').getByRole('button', { name: /^(Create File|Create Folder|Rename)$/ }).click();
   }
-  const rootMenu = ['New File…', 'New Folder…', 'Reveal in Finder'];
-  const folderMenu = ['New File…', 'New Folder…', 'Rename…', 'Reveal in Finder'];
+  const rootMenu = ['New File…', 'New Material…', 'New Folder…', 'Reveal in Finder'];
+  const folderMenu = ['New File…', 'New Material…', 'New Folder…', 'Rename…', 'Reveal in Finder'];
   const fileMenu = ['Open', 'Rename…', 'Reveal in Finder'];
   await pick(rootButton, 'New Folder…', rootMenu);
   await nameEntry('Archive');
