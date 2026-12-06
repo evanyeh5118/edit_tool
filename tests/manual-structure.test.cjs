@@ -50,6 +50,30 @@ test('splitting a registered file keeps the upper module ID and protects against
   assert.equal(store.assemble(project), TEX);
 });
 
+test('approved edits and activation are committed only if the split succeeds', t => {
+  const store = open(t);
+  const project = store.import(WORKSPACE, FILE, DISK), module = top(store, project);
+  const inactive = store.modify(project, module.id, module.active_version_id, 'Original alternative\r\nLast line');
+  const approved = { previous: 'Original alternative\r\nLast line', latex: 'Edited 😀\r\nLower\r\n', activate: true };
+  assert.throws(() => store.split(project, module.id, inactive, 99, approved), /Choose a line/);
+  assert.equal(store.assemble(project), TEX);
+  assert.equal(store.version(project, module.id, inactive).latex, approved.previous);
+  const lower = store.split(project, module.id, inactive, 2, approved);
+  assert.equal(store.assemble(project, lower), 'Lower\r\n');
+  assert.equal(store.assemble(project), approved.latex);
+  store.undoStructure(project);
+  assert.equal(store.module(project, module.id).active_version_id, inactive);
+  assert.equal(store.assemble(project), approved.latex);
+});
+
+test('a split of the edited file text keeps the original revision and line endings', t => {
+  const store = open(t);
+  const { project, opened } = store.splitFile(WORKSPACE, FILE, DISK, 'r1', 2, 'Edited\nLower\n');
+  assert.equal(store.assemble(project, opened), 'Lower\r\n');
+  assert.equal(store.assemble(project), '\ufeffEdited\r\nLower\r\n');
+  assert.equal(store.state(project, DISK.revision).stale, false);
+});
+
 test('repeated splits prepend children and splitting a child goes one level deeper', t => {
   const store = open(t);
   const project = store.import(WORKSPACE, FILE, DISK), parent = top(store, project).id;
@@ -79,6 +103,32 @@ test('first-child merge keeps the parent, promotes grandchildren in order, and c
   assert.deepEqual(store.state(project, 'r1').modules, before.modules);
   assert.deepEqual(store.state(project, 'r1').versions, before.versions);
   assert.equal(store.assemble(project), TEX);
+});
+
+test('reset compiles only the replacement module and undo restores exactly the previous live tree', t => {
+  const store = open(t);
+  const project = store.import(WORKSPACE, FILE, DISK), parent = top(store, project).id;
+  const retired = split(store, project, parent, 3);
+  merge(store, project, parent, retired);
+  const child = split(store, project, parent, 4);
+  const grandchild = split(store, project, child, 2);
+  const revision = store.modify(project, grandchild, store.module(project, grandchild).active_version_id, 'Graph-only edit\r\n');
+  store.activate(project, grandchild, revision);
+  const before = store.assemble(project);
+  const stateBefore = store.state(project, 'r1');
+  assert.notEqual(before, TEX);
+  const replacement = store.resetGraph(project);
+  const after = store.state(project, 'r1');
+  assert.equal(after.rootId, stateBefore.rootId);
+  assert.deepEqual(after.modules.map(module => module.id), [replacement]);
+  assert.equal(store.assemble(project), before);
+  assert.equal(store.assemble(project, replacement), before);
+  assert.throws(() => store.resetGraph(project), /already has one module/);
+  assert.ok(store.get('SELECT retired_by FROM modules WHERE id = ?', grandchild).retired_by);
+  assert.equal(store.undoStructure(project), parent);
+  assert.deepEqual(store.state(project, 'r1').modules, stateBefore.modules);
+  assert.ok(store.get('SELECT retired_by FROM modules WHERE id = ?', retired).retired_by);
+  assert.equal(store.assemble(project), before);
 });
 
 test('the assembled equality guard rolls back all graph writes on mismatch', t => {

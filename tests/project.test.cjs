@@ -131,6 +131,34 @@ test('modification keeps topology and source intact until activation', t => {
   assert.throws(() => store.activate(project, before.rootId, next), /not an editable module/);
 });
 
+test('versions can be saved in place, duplicated, deleted, and the final module deletion preserves children', t => {
+  const store = open(t);
+  const project = importSource(store);
+  const first = rootOf(store.state(project, 'r1'));
+  const child = store.split(project, first.id, first.active_version_id, 8);
+  const current = store.module(project, first.id).active_version_id;
+  const base = store.version(project, first.id, current).latex;
+  const copy = store.modify(project, first.id, current, base);
+  const edited = base.replace('First paragraph.', 'Updated in place.');
+  store.saveVersion(project, first.id, copy, base, edited);
+  assert.equal(store.assemble(project), SOURCE);
+  assert.throws(() => store.saveVersion(project, first.id, copy, base, 'Conflicting edit'), /changed elsewhere/);
+  store.saveVersion(project, first.id, current, base, edited);
+  assert.match(store.assemble(project), /Updated in place/);
+  assert.throws(() => store.deleteVersion(project, first.id, current, true), /remaining versions changed/);
+  assert.deepEqual(store.deleteVersion(project, first.id, current, false), { version: copy });
+  assert.throws(() => store.version(project, first.id, current), /not available/);
+  assert.throws(() => store.deleteVersion(project, first.id, copy, false), /remaining versions changed/);
+  const childSource = store.assemble(project, child);
+  assert.deepEqual(store.deleteVersion(project, first.id, copy, true), { opened: child });
+  assert.equal(store.assemble(project), childSource);
+  assert.equal(store.module(project, child).parent_id, store.root(project).id);
+  const childVersion = store.module(project, child).active_version_id;
+  store.deleteVersion(project, child, childVersion, true);
+  assert.deepEqual(store.state(project, 'r1').modules, []);
+  assert.equal(store.assemble(project), '');
+});
+
 test('invalid SQLite writes and a partial split roll back', t => {
   const store = open(t);
   const project = importSource(store);

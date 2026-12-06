@@ -35,19 +35,6 @@ export function review(title, content, acceptLabel) {
   });
 }
 
-export function reviewChanges(before, after) {
-  const split = text => text.match(/[^\r\n]*(?:\r\n|\n|\r|$)/g).filter(Boolean);
-  const oldLines = split(before), newLines = split(after);
-  let first = 0, oldEnd = oldLines.length, newEnd = newLines.length;
-  while (first < oldEnd && first < newEnd && oldLines[first] === newLines[first]) first++;
-  while (oldEnd > first && newEnd > first && oldLines[oldEnd - 1] === newLines[newEnd - 1]) { oldEnd--; newEnd--; }
-  const diff = el('div');
-  diff.append(el('p', `Changed range from line ${first + 1}. The new version will be saved inactive.`),
-    el('h3', 'Before'), el('pre', oldLines.slice(first, oldEnd).join('') || '(no lines)', 'graph-diff-before'),
-    el('h3', 'After'), el('pre', newLines.slice(first, newEnd).join('') || '(no lines)', 'graph-diff-after'));
-  return review('Review changes', diff, 'Save inactive version');
-}
-
 const NODE_WIDTH = 126, NODE_HEIGHT = 62, COLUMN = 148, LEVEL = 108, PAD = 18;
 const svg = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
 
@@ -73,11 +60,13 @@ function layout(state, collapsed) {
     }
     return node;
   }
-  for (const root of children.get(state.rootId) ?? []) visit(root, 0, [root.position + 1], null);
+  visit({ id: state.rootId, title: 'Manuscript' }, 0, [], null);
   return { nodes, links, width: PAD * 2 + NODE_WIDTH + Math.max(0, leaves - 1) * COLUMN, height: PAD * 2 + maxDepth * LEVEL + NODE_HEIGHT };
 }
 
-export function createGraphPanel({ api, checked, current, selection, openNode, undoStructure, transact, onState }) {
+export const versionLabel = version => version.label ?? `V${version.ordinal}`;
+
+export function createGraphPanel({ api, checked, current, selection, openNode, resetGraph, undoStructure, syncManuscript, hasOriginalDraft, transact, onState }) {
   const body = document.getElementById('graph-body');
   let request = 0;
   let target;
@@ -92,7 +81,9 @@ export function createGraphPanel({ api, checked, current, selection, openNode, u
     const state = target.state;
     if (state === undefined) { body.append(el('p', 'Loading graph…')); return; }
     if (state instanceof Error) { body.append(el('p', state.message), button('Retry', () => refresh(true))); return; }
-    if (state.stale) body.append(el('p', 'The saved .tex file differs from the registered snapshot. The graph still uses its own versions.', 'graph-note'));
+    if (state.sync?.status === 'pending') {
+      body.append(el('p', `Sync pending: ${state.sync.reason}`, 'graph-note'));
+    } else if (state.sync?.status === 'synced') body.append(el('p', 'Synced to the original .tex file.', 'graph-note'));
     const doc = target;
     const selected = selection();
     if (reveal) {
@@ -100,7 +91,9 @@ export function createGraphPanel({ api, checked, current, selection, openNode, u
       for (let parent = byId.get(selected)?.parent_id; parent; parent = byId.get(parent)?.parent_id) doc.collapsed.delete(parent);
     }
     const actions = el('div', undefined, 'graph-actions graph-map-toolbar');
-    actions.append(button('Refresh graph', () => refresh(true)));
+    actions.append(button('Refresh graph', () => refresh(true)),
+      button('Reset Graph', () => run(() => resetGraph(doc)), state.modules.length === 1));
+    if (state.sync?.retryable) actions.append(button('Sync Manuscript', () => run(() => syncManuscript(doc))));
     if (state.structureUndo) {
       const undo = button('Undo Last Structure Change', () => run(() => undoStructure(doc)), state.structureUndo.blocked);
       if (state.structureUndo.blocked) undo.title = 'Newer saved graph edits prevent undo.';
@@ -135,13 +128,14 @@ export function createGraphPanel({ api, checked, current, selection, openNode, u
       block.style.left = `${x - NODE_WIDTH / 2}px`;
       block.style.top = `${y}px`;
       const item = button('', () => run(() => openNode(doc, module)));
-      item.className = 'graph-node';
-      item.dataset.module = module.id;
+      const isRoot = module.id === state.rootId;
+      item.className = isRoot ? 'graph-node graph-root' : 'graph-node';
+      if (!isRoot) item.dataset.module = module.id;
       item.setAttribute('aria-pressed', String(module.id === selected));
       if (module.id === selected) selectedNode = { x, y };
       const title = module.title;
-      const active = state.versions.find(version => version.id === module.active_version_id)?.ordinal;
-      const caption = `${order.join('.')} · V${active} source`;
+      const active = state.versions.find(version => version.id === module.active_version_id);
+      const caption = isRoot ? 'Original .tex file' : `${order.join('.')} · ${active ? versionLabel(active) : 'Saved'} source`;
       item.setAttribute('aria-label', title);
       item.title = `${title} · ${caption}`;
       item.append(el('strong', title), el('small', caption));
@@ -161,7 +155,7 @@ export function createGraphPanel({ api, checked, current, selection, openNode, u
       map.append(block);
     }
     viewport.append(map);
-    body.append(viewport, el('p', 'Assembly reads each block’s source, then its children in order.', 'graph-note graph-legend'));
+    body.append(viewport, el('p', 'Only modules in the Manuscript tree sync to the original .tex file. Collapsing a branch does not exclude it.', 'graph-note graph-legend'));
     if (doc.mapScroll) [viewport.scrollLeft, viewport.scrollTop] = doc.mapScroll;
     if ((reveal || !doc.mapScroll) && selectedNode) {
       const left = selectedNode.x - NODE_WIDTH / 2, right = left + NODE_WIDTH;
@@ -188,7 +182,7 @@ export function createGraphPanel({ api, checked, current, selection, openNode, u
     render({ reveal: !reload });
     if (!doc || (!reload && doc.state !== undefined)) return;
     try {
-      const { state } = await checked(api.state(doc.path));
+      const { state } = await checked(api.state(doc.path, hasOriginalDraft(doc)));
       if (token === request) update(doc, state);
     } catch (error) {
       if (token === request) update(doc, error);

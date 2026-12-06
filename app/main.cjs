@@ -199,7 +199,18 @@ handle('workspace:new-file', async (_window, parent, name, source) => {
   return entry;
 });
 handle('workspace:new-folder', async (_window, parent, name) => workspaceOrThrow().createFolder(parent, name));
-handle('workspace:save', async (_window, relative, source, revision) => workspaceOrThrow().save(relative, source, revision));
+function savePlainFile(workspace, relative, source, revision) {
+  return queueGraph(async () => {
+    if (workspace !== selectedWorkspace) throw new Error('The workspace changed. Try again.');
+    const store = graphStore || existsSync(graphPath()) ? graphs() : undefined;
+    const project = store?.find(workspace.root, relative);
+    if (project?.managed) throw new Error('Edit the modules to update this manuscript.');
+    const result = await workspace.save(relative, source, revision);
+    if (project) store.rebasePlain(project, source, result.revision);
+    return result;
+  });
+}
+handle('workspace:save', async (_window, relative, source, revision) => savePlainFile(workspaceOrThrow(), relative, source, revision));
 handle('workspace:rename', async (_window, relative, name, kind) => {
   const workspace = workspaceOrThrow();
   return queueGraph(async () => {
@@ -226,74 +237,101 @@ handle('workspace:rename', async (_window, relative, name, kind) => {
 
 // Only the saved, workspace-scoped file may select a manuscript. The renderer
 // cannot open arbitrary databases or supply a source snapshot for import.
-function graphWindow(window, relative, action) {
+function graphWindow(window, relative, action, allowUnavailable = false) {
   const workspace = workspaceOrThrow();
   return queueGraph(async () => {
-    const disk = await workspace.readDocument(relative, { preserveBOM: true });
+    const disk = await workspace.readDocument(relative, { preserveBOM: true }).catch(error => {
+      if (!allowUnavailable || !graphs().find(workspace.root, relative)?.managed) throw error;
+      return undefined;
+    });
     if (window !== mainWindow || workspace !== selectedWorkspace) throw new Error('The workspace changed. Try again.');
-    return action(workspace.root, disk);
+    return action(workspace.root, disk, workspace);
   });
 }
-function graphAction(channel, action) {
-  handle(`graph:${channel}`, (window, relative, ...args) => graphWindow(window, relative, (root, disk) => {
-    const store = graphs();
-    return action(store, store.requireProject(root, relative), disk.revision, ...args);
-  }));
+// All graph changes and file writes run in graphQueue. The graph commits first;
+// if a filesystem write is unsafe or fails, the graph remains saved and pending.
+async function manuscriptState(workspace, relative, disk, { write = false, explicit = false, held = false } = {}) {
+  const store = graphs();
+  const lookup = () => store.requireProject(workspace.root, relative);
+  let project = lookup();
+  let sync;
+  if (project.managed) {
+    const latex = store.assemble(project, undefined, Infinity);
+    if (!disk) {
+      sync = { status: 'pending', reason: 'The original .tex file is unavailable. It was not overwritten.', retryable: false };
+    } else if (latex === disk.source) {
+      if (project.synced_revision !== disk.revision) store.recordSync(project, disk.revision);
+      sync = { status: 'synced' };
+    } else if (disk.revision !== (project.synced_revision ?? project.source_revision)) {
+      sync = { status: 'pending', reason: 'The .tex file changed outside the graph. It was not overwritten.', retryable: false };
+    } else if (held) {
+      sync = { status: 'pending', reason: 'The original tab has unsaved edits. Sync has not overwritten them.', retryable: true };
+    } else if (project.synced_revision === null && !explicit) {
+      sync = { status: 'pending', reason: 'This graph has not synced to its original file yet. Use Sync Manuscript to review the first write.', retryable: true };
+    } else if (write) {
+      try {
+        if (workspace !== selectedWorkspace) throw new Error('The workspace changed.');
+        const { revision } = await workspace.save(relative, latex, disk.revision);
+        disk = { source: latex, revision };
+        store.recordSync(project, revision);
+        sync = { status: 'synced' };
+      } catch (error) {
+        const current = await workspace.readDocument(relative, { preserveBOM: true }).catch(() => undefined);
+        const external = !current || current.revision !== disk.revision;
+        disk = current;
+        sync = { status: 'pending', reason: external ? 'The .tex file changed or is unavailable. It was not overwritten.' : `Could not sync the .tex file: ${error.message}`,
+          retryable: !external };
+      }
+    } else {
+      sync = { status: 'pending', reason: 'Saved graph changes have not been written to the .tex file yet.', retryable: true };
+    }
+    project = lookup();
+  }
+  return { ...store.state(project, disk?.revision), sync,
+    disk: disk && { source: disk.source, revision: disk.revision } };
 }
-handle('graph:state', (window, relative) => graphWindow(window, relative, (root, disk) => {
+
+function graphMutation(channel, action) {
+  handle(`graph:${channel}`, (window, relative, held, ...args) => graphWindow(window, relative, async (root, disk, workspace) => {
+    const store = graphs();
+    const project = store.requireProject(root, relative);
+    const before = store.assemble(project, undefined, Infinity);
+    const result = action(store, project, ...args);
+    const write = store.assemble(project, undefined, Infinity) !== before;
+    return { ...result, state: await manuscriptState(workspace, relative, disk, { write, held: held === true }) };
+  }, true));
+}
+handle('graph:state', (window, relative, held) => graphWindow(window, relative, async (root, disk, workspace) => {
   const store = graphs();
   const project = store.find(root, relative) ?? store.import(root, relative, disk);
-  return { state: store.state(project, disk.revision) };
-}));
-handle('graph:split-file', (window, relative, revision, line) => graphWindow(window, relative, (root, disk) => {
+  // A file that has not entered graph mode is still an ordinary editable file.
+  if (!project.managed && project.source_revision !== disk.revision) store.rebasePlain(project, disk.source, disk.revision);
+  return { state: await manuscriptState(workspace, relative, disk, { held: held === true }) };
+}, true));
+handle('graph:sync', (window, relative, held) => graphWindow(window, relative, async (_root, disk, workspace) => ({
+  state: await manuscriptState(workspace, relative, disk, { write: true, explicit: true, held: held === true }),
+}), true));
+handle('graph:split-file', (window, relative, held, revision, line, edited) => graphWindow(window, relative, async (root, disk, workspace) => {
   const store = graphs();
-  const { project, opened } = store.splitFile(root, relative, disk, revision, line);
-  return { state: store.state(project, disk.revision), opened };
+  const { project, opened } = store.splitFile(root, relative, disk, revision, line, edited);
+  const write = store.assemble(project, undefined, Infinity) !== disk.source;
+  return { opened, state: await manuscriptState(workspace, relative, disk, { write, held: held === true }) };
 }));
-graphAction('split-module', (store, project, revision, module, version, line) => {
-  const opened = store.split(project, module, version, line);
-  return { state: store.state(project, revision), opened };
-});
-graphAction('merge-first', (store, project, revision, module, child, version) => {
-  const opened = store.mergeFirst(project, module, child, version);
-  return { state: store.state(project, revision), opened };
-});
-graphAction('undo-structure', (store, project, revision) => {
-  const opened = store.undoStructure(project);
-  return { state: store.state(project, revision), opened };
-});
-function graphAssembly(window, relative) {
-  return graphWindow(window, relative, root => {
-    const store = graphs();
-    return store.transaction(() => store.assemble(store.requireProject(root, relative)));
-  });
-}
-handle('graph:assemble', async (window, relative) => ({ latex: await graphAssembly(window, relative) }));
-handle('graph:export', async (window, relative) => {
-  const workspace = workspaceOrThrow();
-  const latex = await graphAssembly(window, relative);
-  const name = path.posix.basename(relative).replace(/\.tex$/i, '') + '-assembled.tex';
-  const choice = await dialog.showSaveDialog(window, {
-    title: 'Export Assembled Manuscript', defaultPath: path.join(workspace.root, path.posix.dirname(relative), name),
-    filters: [{ name: 'LaTeX', extensions: ['tex'] }],
-  });
-  if (choice.canceled || !choice.filePath || window !== mainWindow || workspace !== selectedWorkspace) return {};
-  const destination = await workspace.locationForSave(choice.filePath);
-  // Export only creates a new file. Even a confirmed existing path cannot replace the original.
-  return workspace.createFile(destination.parent, destination.name, latex);
-});
-graphAction('version', (store, project, _rev, module, version) => {
+graphMutation('split-module', (store, project, module, version, line, approved) => ({ opened: store.split(project, module, version, line, approved) }));
+graphMutation('rename-module', (store, project, module, name) => store.renameModule(project, module, name));
+graphMutation('rename-version', (store, project, module, version, name) => store.renameVersion(project, module, version, name));
+graphMutation('reset', (store, project) => ({ opened: store.resetGraph(project) }));
+graphMutation('undo-structure', (store, project) => ({ opened: store.undoStructure(project) }));
+handle('graph:version', (window, relative, module, version) => graphWindow(window, relative, root => {
+  const store = graphs();
+  const project = store.requireProject(root, relative);
   store.visibleModule(project, module);
   return { latex: store.version(project, module, version).latex };
-});
-graphAction('modify', (store, project, revision, module, version, latex) => {
-  const nextVersion = store.modify(project, module, version, latex);
-  return { state: store.state(project, revision), nextVersion };
-});
-graphAction('activate', (store, project, revision, module, version) => {
-  store.activate(project, module, version);
-  return { state: store.state(project, revision) };
-});
+}, true));
+graphMutation('modify', (store, project, module, version, latex) => ({ nextVersion: store.modify(project, module, version, latex) }));
+graphMutation('save-version', (store, project, module, version, previous, latex) => store.saveVersion(project, module, version, previous, latex));
+graphMutation('delete-version', (store, project, module, version, deleteModule) => store.deleteVersion(project, module, version, deleteModule));
+graphMutation('activate', (store, project, module, version) => store.activate(project, module, version));
 handle('workspace:reveal', async (_window, relative, folder) => {
   const workspace = workspaceOrThrow();
   const target = folder === true ? await workspace.revealFolder(relative) : await workspace.reveal(relative, true);
@@ -322,7 +360,7 @@ handle('workspace:save-as', async (window, source, relative, revision) => {
   const workspace = selectedWorkspace ?? opened.workspace;
   const { parent, name } = await workspace.locationForSave(choice.filePath);
   const target = await workspace.target(parent, name, true);
-  if (relative && target.path === relative) return { path: relative, name: target.name, ...await workspace.save(relative, source, revision) };
+  if (relative && target.path === relative) return { path: relative, name: target.name, ...await savePlainFile(workspace, relative, source, revision) };
   const entry = await workspace.createFile(parent, name, source);
   if (opened && window === mainWindow) selectedWorkspace = workspace;
   await rememberWorkspace(workspace, entry.path);
@@ -349,7 +387,12 @@ handle('latex:compile', async (_window, relative, source) => {
   const controller = new AbortController();
   activeBuild = controller;
   try {
-    await workspace.reveal(relative);
+    await queueGraph(async () => {
+      await workspace.reveal(relative);
+      if ((graphStore || existsSync(graphPath())) && graphs().find(workspace.root, relative)?.managed) {
+        throw new Error('Use Compile Manuscript to compile the synced .tex file.');
+      }
+    });
     const pdf = await compileLatex(source, { signal: controller.signal });
     controller.signal.throwIfAborted();
     const output = await workspace.publishPdf(relative, pdf);
@@ -367,7 +410,14 @@ handle('graph:preview', async (window, relative) => {
   activeBuild = controller;
   try {
     const workspace = workspaceOrThrow();
-    const source = await graphAssembly(window, relative);
+    const source = await graphWindow(window, relative, (root, disk) => {
+      const store = graphs();
+      const project = store.requireProject(root, relative);
+      if (!disk) throw new Error('Sync pending: the original .tex file is unavailable.');
+      if (store.assemble(project, undefined, Infinity) !== disk.source) throw new Error('Sync pending: the original .tex file does not match the active manuscript.');
+      if (project.synced_revision !== disk.revision) store.recordSync(project, disk.revision);
+      return disk.source;
+    }, true);
     const pdf = await compileLatex(source, { signal: controller.signal });
     controller.signal.throwIfAborted();
     if (window !== mainWindow || workspace !== selectedWorkspace) throw new Error('The workspace changed. Try again.');

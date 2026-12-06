@@ -1,4 +1,4 @@
-import { button, createGraphPanel, el, review, reviewChanges } from '/graph.mjs';
+import { button, createGraphPanel, el, review, versionLabel } from '/graph.mjs';
 
 const STARTER = String.raw`\documentclass{article}
 \usepackage{amsmath}
@@ -32,17 +32,17 @@ let active;
 let serial = 0;
 const expanded = new Set();
 const graphDocs = new Map();
-const sourceTab = tab => !!tab && ['tex', 'module', 'assembly'].includes(tab.kind);
-const dirty = tab => !!tab && (tab.kind === 'tex' || tab.draft) && tab.buffer !== tab.baseline;
+const sourceTab = tab => tab?.kind === 'tex' || tab?.kind === 'module';
+const dirty = tab => !!tab && (tab.kind === 'tex' || tab.kind === 'module') && tab.buffer !== tab.baseline;
 const parentOf = file => file.slice(0, Math.max(0, file.lastIndexOf('/')));
 const tabLabel = tab => tab.path || (tab.kind === 'module' ? moduleTrail(tab) : tab.graphSource ? `${tab.graphSource.path} / ${tab.name}` : `${tab.name} (scratch)`);
 const status = message => { get('status').textContent = message; };
 const show = (id, yes) => { get(id).hidden = !yes; };
 const graph = createGraphPanel({ api: api.graph, checked, current: currentGraph,
-  selection: () => active?.moduleId,
-  openNode: openModule,
-  undoStructure,
-  onState: doc => { if (active?.graphSource === doc && sourceTab(active)) graphEditorControls(); },
+  selection: () => active?.kind === 'tex' ? currentGraph()?.state?.rootId : active?.moduleId,
+  openNode: (doc, module) => module.id === doc.state.rootId ? openManuscript(doc) : openModule(doc, module),
+  resetGraph, undoStructure, syncManuscript, hasOriginalDraft: doc => dirty(originalTab(doc)),
+  onState: reflectManuscript,
   transact, status });
 
 function currentGraph() {
@@ -63,18 +63,19 @@ function controls() {
   get('open-folder').disabled = switching;
   get('workspace-name').disabled = !folderName || switching;
   show('file-actions', !!folderName);
-  const graphMode = !!active?.graphSource;
+  const doc = currentGraph();
+  const managedFile = active?.kind === 'tex' && doc?.state?.managed;
+  const graphMode = !!active?.graphSource || managedFile;
   get('graph-editor-controls').inert = switching;
-  source.readOnly = switching || (active?.kind !== 'tex' && !active?.draft);
+  get('module-name-editor').inert = switching;
+  source.readOnly = switching || !sourceTab(active) || !!managedFile;
   source.disabled = !sourceTab(active);
-  get('save').disabled = switching || !(active?.kind === 'tex' || (active?.draft && dirty(active)));
-  get('save').textContent = graphMode ? 'Save version' : 'Save';
-  show('split-line', (active?.kind === 'tex' && !!active.path) || active?.kind === 'module');
+  get('save').disabled = switching || !(active?.kind === 'tex' && !managedFile || (active?.kind === 'module' && dirty(active)));
+  get('save').textContent = active?.kind === 'module' ? 'Save version' : 'Save';
+  show('split-line', (active?.kind === 'tex' && !!active.path && !managedFile) || active?.kind === 'module');
   get('split-line').disabled = switching;
-  show('view-manuscript', !!currentGraph() && active?.kind !== 'assembly');
+  show('view-manuscript', !!active?.graphSource);
   get('view-manuscript').disabled = switching;
-  show('export-graph', graphMode);
-  get('export-graph').disabled = switching;
   get('compile-label').textContent = graphMode ? 'Compile Manuscript' : 'Compile PDF';
   get('compile').title = graphMode ? 'Compile Manuscript (⌘↵)' : 'Compile PDF (⌘↵)';
   get('compile').disabled = busy || switching || (!graphMode && active?.kind !== 'tex');
@@ -87,8 +88,11 @@ function controls() {
 
 function sourceState() {
   if (!sourceTab(active)) return;
-  get('source-state').textContent = active.kind === 'assembly' ? 'Read-only assembly' : active.kind === 'module'
-    ? active.draft ? (dirty(active) ? 'Draft · not saved' : 'Draft') : 'Saved version'
+  const doc = currentGraph();
+  const syncPending = doc?.state?.sync?.status === 'pending';
+  get('source-state').textContent = active.kind === 'module'
+    ? `${dirty(active) ? 'Version · not saved' : 'Saved version'}${syncPending ? ' · Manuscript sync pending' : ''}`
+    : doc?.state?.managed ? (dirty(active) ? 'Unsaved edits kept' : doc.state.sync?.status === 'synced' ? 'Synced from graph' : 'Sync pending')
     : dirty(active) ? 'Modified · not saved' : active.path ? 'On disk' : 'Scratch · not saved';
   show('errors', !!active.error);
   get('errors').open = !!active.error;
@@ -195,7 +199,6 @@ function stashCursor() {
 
 async function activate(tab, remember = false) {
   if (active === tab) return;
-  if (tab?.kind === 'assembly') await loadAssembly(tab);
   stashCursor();
   active = tab;
   const file = tab?.path ?? tab?.graphSource?.path;
@@ -207,7 +210,7 @@ async function activate(tab, remember = false) {
 
 function textTab({ path, name, source: text, revision }) {
   // Match textarea line-ending normalization so loading a file never marks it dirty.
-  const buffer = text.replace(/\r\n?/g, '\n');
+  const buffer = originalBuffer(text);
   return { id: ++serial, kind: 'tex', path, name, buffer, baseline: buffer, revision };
 }
 
@@ -220,12 +223,12 @@ async function openEntry(entry) {
 }
 
 source.addEventListener('input', () => {
-  if (active?.kind !== 'tex' && !active?.draft) return;
+  if (active?.kind !== 'tex' && active?.kind !== 'module') return;
   active.buffer = source.value;
   updateTabLabel(active);
   sourceState();
   controls();
-  status(build?.tab === active ? `Compiling ${tabLabel(active)}…` : active.draft ? 'Module draft edited' : 'Source edited');
+  status(build?.tab === active ? `Compiling ${tabLabel(active)}…` : 'Source edited');
 });
 
 async function transact(action) {
@@ -266,17 +269,22 @@ function showEditingState(tab) {
 }
 
 const normalized = latex => latex.replace(/\r\n?/g, '\n');
+const originalBuffer = latex => normalized(latex.replace(/^\ufeff/, ''));
 
 async function openModule(doc, module) {
   let tab = tabs.find(item => item.kind === 'module' && item.graphSource === doc && item.moduleId === module.id);
-  if (!tab) {
+  if (!tab || (!dirty(tab) && !doc.state?.managed)) {
     const { latex } = await checked(api.graph.version(doc.path, module.id, module.active_version_id));
     const buffer = normalized(latex);
-    tab = { id: ++serial, kind: 'module', graphSource: doc, moduleId: module.id,
-      name: module.title, version: module.active_version_id, latex, buffer, baseline: buffer };
-    tabs.push(tab);
+    const saved = { version: module.active_version_id, latex, buffer, baseline: buffer };
+    if (tab) Object.assign(tab, saved);
+    else {
+      tab = { id: ++serial, kind: 'module', graphSource: doc, moduleId: module.id, name: module.title, ...saved };
+      tabs.push(tab);
+    }
   }
-  await activate(tab);
+  if (tab === active) showEditingState(tab);
+  else await activate(tab);
   get(`tab-${tab.id}`)?.focus({ preventScroll: true });
 }
 
@@ -291,34 +299,59 @@ function moduleTrail(tab) {
   return [doc.path, ...(labels.length ? labels : [tab.name])].join(' / ');
 }
 
-async function loadAssembly(tab) {
-  try {
-    const { latex } = await checked(api.graph.assemble(tab.graphSource.path));
-    tab.buffer = normalized(latex);
-    tab.error = undefined;
-  } catch (error) {
-    tab.buffer = '';
-    tab.error = error.message;
+const originalTab = doc => tabs.find(tab => tab.kind === 'tex' && tab.path === doc.path);
+const graphWrite = (doc, action, ...args) => checked(api.graph[action](doc.path, dirty(originalTab(doc)), ...args));
+
+function reflectManuscript(doc) {
+  const tab = originalTab(doc), disk = doc.state?.disk;
+  if (tab && disk && !dirty(tab) && tab.revision !== disk.revision) {
+    tab.buffer = tab.baseline = originalBuffer(disk.source);
+    tab.revision = disk.revision;
+    if (active === tab) source.value = tab.buffer;
   }
+  let renamed = false;
+  for (const item of tabs) {
+    if (item.kind !== 'module' || item.graphSource !== doc) continue;
+    const title = doc.state?.modules?.find(module => module.id === item.moduleId)?.title;
+    if (title && title !== item.name) { item.name = title; renamed = true; }
+  }
+  if (renamed) drawTabs();
+  if (active?.graphSource === doc && active.kind === 'module') {
+    if (renamed) {
+      get('source-name').textContent = active.name;
+      get('source-name').title = tabLabel(active);
+    }
+    graphEditorControls();
+    sourceState();
+  }
+  if (active === tab) { sourceState(); controls(); }
 }
 
-async function openAssembly(doc) {
-  let tab = tabs.find(item => item.kind === 'assembly' && item.graphSource === doc);
-  if (!tab) {
-    tab = { id: ++serial, kind: 'assembly', graphSource: doc, name: `${doc.name} · Assembled` };
-    tabs.push(tab);
-  }
-  if (tab === active) { await loadAssembly(tab); showEditingState(tab); }
-  else await activate(tab);
-  get(`tab-${tab.id}`)?.focus({ preventScroll: true });
+async function openManuscript(doc) {
+  await openEntry({ path: doc.path, name: doc.name, kind: 'tex' });
+  await graph.refresh(true);
+  get(`tab-${active?.id}`)?.focus({ preventScroll: true });
 }
 
-async function setGraphState(doc, state, assemblyChanged = false) {
-  graph.update(doc, state);
-  if (assemblyChanged) {
-    const assembled = tabs.find(tab => tab.kind === 'assembly' && tab.graphSource === doc);
-    if (assembled) { await loadAssembly(assembled); showEditingState(assembled); }
+function setGraphState(doc, state) { graph.update(doc, state); }
+
+async function syncManuscript(doc) {
+  const tab = originalTab(doc);
+  const pending = doc.state.sync;
+  const held = dirty(tab);
+  const detail = held
+    ? 'Replace the unsaved edits in the original tab with the saved graph text? This cannot overwrite an externally changed file.'
+    : 'Write the saved graph text to the original .tex file? Outside changes are protected.';
+  if (!await review('Sync manuscript?', el('p', detail), 'Sync Manuscript')) return;
+  const { state } = await checked(api.graph.sync(doc.path, false));
+  if (held && state.sync?.status === 'synced') {
+    tab.buffer = tab.baseline = originalBuffer(state.disk.source);
+    tab.revision = state.disk.revision;
+    showEditingState(tab);
+    updateTabLabel(tab);
   }
+  setGraphState(doc, state);
+  status(state.sync?.status === 'synced' ? 'Manuscript synced to the original file.' : state.sync?.reason ?? pending?.reason ?? 'No changes to sync.');
 }
 
 function ensureNoDrafts(doc, affected) {
@@ -330,7 +363,7 @@ function ensureNoDrafts(doc, affected) {
 }
 
 async function finishStructure(doc, { state, opened }, message) {
-  await setGraphState(doc, state, true);
+  setGraphState(doc, state);
   const live = new Set(state.modules.map(module => module.id));
   // Clean tabs for retired nodes close, but never silently discard a draft.
   tabs = tabs.filter(tab => tab.graphSource !== doc || tab.kind !== 'module' || live.has(tab.moduleId) || dirty(tab));
@@ -341,54 +374,163 @@ async function finishStructure(doc, { state, opened }, message) {
     const module = state.modules.find(item => item.id === tab.moduleId);
     const { latex } = await checked(api.graph.version(doc.path, module.id, module.active_version_id));
     const buffer = normalized(latex);
-    Object.assign(tab, { draft: false, latex, buffer, baseline: buffer, version: module.active_version_id, start: 0, end: 0, scroll: 0 });
+    Object.assign(tab, { latex, buffer, baseline: buffer, version: module.active_version_id, start: 0, end: 0, scroll: 0 });
     showEditingState(tab);
   }
   drawTabs();
   const target = state.modules.find(module => module.id === opened);
   if (target) { await openModule(doc, target); source.setSelectionRange(0, 0); source.focus(); }
+  else await openManuscript(doc);
   status(message);
 }
 
 async function splitAtCaret() {
   const tab = active;
   if (!tab || (tab.kind !== 'tex' && tab.kind !== 'module')) return;
-  if (dirty(tab) || tab.draft) throw new Error('Save or discard the draft before splitting. Activate the saved version you want to split.');
   const doc = currentGraph();
   if (!doc) throw new Error('Save the LaTeX file before splitting.');
   const line = 1 + (source.value.slice(0, source.selectionStart).match(/\n/g)?.length ?? 0);
-  const result = await checked(tab.kind === 'tex'
-    ? api.graph.splitFile(doc.path, tab.revision, line)
-    : api.graph.splitModule(doc.path, tab.moduleId, tab.version, line));
-  await finishStructure(doc, result, `Split before line ${line}. The assembled LaTeX is unchanged.`);
+  const changed = dirty(tab);
+  let result, message;
+  if (tab.kind === 'tex') {
+    if (doc.state?.managed || (doc.state?.modules && (doc.state.stale || doc.state.modules.length !== 1))) {
+      throw new Error('Open the relevant module in the graph to split it; the original file no longer maps to a single module.');
+    }
+    if (changed && !await review('Split the edited text?',
+      el('p', `Save the text in this editor to the original .tex file and split its graph before line ${line}. Outside changes are protected.`),
+      'Use Edited Text and Split')) return;
+    // The confirmation authorizes using this buffer, rather than replacing it with graph text.
+    result = await checked(api.graph.splitFile(doc.path, false, tab.revision, line, changed ? tab.buffer : undefined));
+    if (changed && result.state.sync?.status === 'synced') {
+      tab.buffer = tab.baseline = originalBuffer(result.state.disk.source);
+      tab.revision = result.state.disk.revision;
+    }
+    message = changed ? `Split before line ${line} using the edited manuscript.` : undefined;
+  } else {
+    const module = doc.state?.modules?.find(item => item.id === tab.moduleId);
+    if (!module) throw new Error('Module state is unavailable. Try Refresh graph.');
+    const activate = module.active_version_id !== tab.version;
+    if (changed || activate) {
+      const action = activate ? (changed ? 'Save, Activate and Split' : 'Activate and Split') : 'Save and Split';
+      const detail = `${changed ? 'Save the edits in this version. ' : ''}${activate ? 'Make this version active in the manuscript. ' : ''}Then split before line ${line}.`;
+      if (!await review('Split this module?', el('p', detail), action)) return;
+      message = `Split before line ${line} using the ${changed ? 'edited' : 'newly active'} version.`;
+    }
+    result = await graphWrite(doc, 'splitModule', tab.moduleId, tab.version, line,
+      { previous: tab.latex, latex: editedLatex(tab), activate });
+    // The edits were committed with the split; reload the upper fragment in this tab.
+    if (changed) tab.baseline = tab.buffer;
+  }
+  await finishStructure(doc, result, message ?? `Split before line ${line}. The assembled LaTeX is unchanged.`);
 }
 
-async function mergeFirst(doc, parent, child, version) {
-  ensureNoDrafts(doc, [parent.id, child.id]);
-  const result = await checked(api.graph.mergeFirst(doc.path, parent.id, child.id, version));
-  await finishStructure(doc, result, 'Merged with the first child. The assembled LaTeX is unchanged.');
+async function resetGraph(doc) {
+  ensureNoDrafts(doc, doc.state.modules.map(module => module.id));
+  const confirmed = await review('Reset manuscript graph?',
+    el('p', 'This replaces the current graph with one module containing the same assembled LaTeX. The original .tex file will not change. You can undo the reset until you save a newer graph edit.'), 'Reset Graph');
+  if (!confirmed) return;
+  const result = await graphWrite(doc, 'reset');
+  doc.collapsed.clear();
+  await finishStructure(doc, result, 'Graph reset to one module. The assembled LaTeX is unchanged.');
 }
 
 async function undoStructure(doc) {
   ensureNoDrafts(doc, doc.state.structureUndo.affected);
-  const result = await checked(api.graph.undoStructure(doc.path));
+  const result = await graphWrite(doc, 'undoStructure');
   await finishStructure(doc, result, 'Undid the last structure change. The assembled LaTeX is unchanged.');
 }
 
-async function saveModule(tab) {
-  if (!tab.draft || !dirty(tab)) return true;
+function editedLatex(tab) {
+  if (!dirty(tab)) return tab.latex;
   const endings = new Set(tab.latex.match(/\r\n|\r|\n/g) ?? []);
   const ending = endings.size === 1 ? [...endings][0] : '\n';
-  const latex = tab.buffer.replace(/\n/g, ending);
-  if (!await reviewChanges(tab.latex, latex)) return false;
-  const doc = tab.graphSource;
-  const { state, nextVersion } = await checked(api.graph.modify(doc.path, tab.moduleId, tab.version, latex));
-  Object.assign(tab, { draft: false, latex, version: nextVersion, baseline: tab.buffer });
-  await setGraphState(doc, state);
+  return tab.buffer.replace(/\n/g, ending);
+}
+
+async function selectVersion(tab, version) {
+  const { latex } = await checked(api.graph.version(tab.graphSource.path, tab.moduleId, version));
+  const buffer = normalized(latex);
+  Object.assign(tab, { version, latex, buffer, baseline: buffer });
+  showEditingState(tab);
+}
+
+async function saveModule(tab) {
+  if (!dirty(tab)) return true;
+  const doc = tab.graphSource, latex = editedLatex(tab);
+  const { state } = await graphWrite(doc, 'saveVersion', tab.moduleId, tab.version, tab.latex, latex);
+  Object.assign(tab, { latex, baseline: tab.buffer });
+  setGraphState(doc, state);
   updateTabLabel(tab);
   showEditingState(tab);
-  status('Saved an inactive version. Activate it to include it in the manuscript.');
+  status('Saved the selected version.');
   return true;
+}
+
+async function addVersion(tab) {
+  const doc = tab.graphSource, latex = editedLatex(tab);
+  const { state, nextVersion } = await graphWrite(doc, 'modify', tab.moduleId, tab.version, latex);
+  Object.assign(tab, { latex, version: nextVersion, baseline: tab.buffer });
+  setGraphState(doc, state);
+  showEditingState(tab);
+  status('Added an inactive version. Activate it to include it in the manuscript.');
+}
+
+function editNameInline(trigger, label, kind, save) {
+  if (switching) return;
+  const input = el('input', undefined, 'inline-graph-name');
+  input.type = 'text';
+  input.value = label;
+  input.maxLength = 255;
+  input.setAttribute('aria-label', `${kind} name`);
+  input.title = 'Enter to save · Escape or click away to cancel';
+  const restore = focus => {
+    if (!input.isConnected) return;
+    input.replaceWith(trigger);
+    if (focus) trigger.focus({ preventScroll: true });
+  };
+  // A graph refresh can remove the focused input; don't replace it during that removal.
+  input.addEventListener('blur', () => queueMicrotask(() => restore(false)));
+  input.addEventListener('input', () => input.setCustomValidity(''));
+  input.addEventListener('keydown', event => {
+    if (event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+    event.preventDefault();
+    const name = input.value.trim();
+    if (event.key === 'Enter' && !name) {
+      input.setCustomValidity('Enter a name.');
+      input.reportValidity();
+      return;
+    }
+    restore(true);
+    if (event.key === 'Enter' && name !== label) void transact(() => save(name));
+  });
+  trigger.replaceWith(input);
+  input.focus({ preventScroll: true });
+  input.select();
+}
+
+async function renameGraphItem(tab, module, version, name) {
+  const args = version ? [module.id, version.id, name] : [module.id, name];
+  const { state } = await graphWrite(tab.graphSource, version ? 'renameVersion' : 'renameModule', ...args);
+  setGraphState(tab.graphSource, state);
+  status(`${version ? 'Version' : 'Module'} renamed to ${name}.`);
+}
+
+async function deleteVersion(tab, module, viewed, versions) {
+  const doc = tab.graphSource, last = versions.length === 1;
+  let detail = last
+    ? 'This is the only version. Delete the module and its text from the manuscript? Any children will stay in the graph.'
+    : `Delete ${versionLabel(viewed)}?${tab.version === module.active_version_id ? ' The newest remaining version will become active.' : ''}`;
+  if (dirty(tab)) detail += ' Unsaved edits in this version will be discarded.';
+  if (!await review(last ? 'Delete module?' : 'Delete version?', el('p', detail), last ? 'Delete Module' : 'Delete Version')) return;
+  const result = await graphWrite(doc, 'deleteVersion', tab.moduleId, tab.version, last);
+  if (last) {
+    tab.buffer = tab.baseline;
+    await finishStructure(doc, result, 'Module deleted. Its children remain in the manuscript.');
+  } else {
+    setGraphState(doc, result.state);
+    await selectVersion(tab, result.version);
+    status('Version deleted.');
+  }
 }
 
 function graphEditorControls() {
@@ -397,66 +539,48 @@ function graphEditorControls() {
   const doc = tab?.graphSource;
   area.replaceChildren();
   area.hidden = !doc;
+  const moduleNameEditor = get('module-name-editor');
+  moduleNameEditor.replaceChildren();
+  show('module-name-editor', false);
+  show('source-name', true);
   if (!doc) return;
   const run = action => () => void transact(action);
   const state = doc.state;
-  if (tab.kind === 'assembly') {
-    const row = el('div', undefined, 'graph-actions');
-    row.append(el('span', 'Read-only manuscript. Select a graph block to edit its own source.', 'graph-note'));
-    area.append(row);
-    return;
-  }
   const module = state?.modules?.find(item => item.id === tab.moduleId);
   const versions = state?.versions?.filter(item => item.module_id === tab.moduleId) ?? [];
   const viewed = versions.find(item => item.id === tab.version);
   if (!module || !viewed) { area.append(el('p', 'Module state is unavailable. Try Refresh graph.', 'graph-note')); return; }
+  const moduleName = button(module.title, () => editNameInline(moduleName, module.title, 'Module',
+    name => renameGraphItem(tab, module, undefined, name)));
+  moduleName.title = 'Click to rename module';
+  moduleNameEditor.append(moduleName);
+  show('source-name', false);
+  show('module-name-editor', true);
   const row = el('div', undefined, 'graph-actions');
   row.setAttribute('role', 'group');
   row.setAttribute('aria-label', 'Module versions');
-  row.append(el('span', tab.draft ? 'Draft from' : 'Versions', 'graph-version-label'));
+  row.append(el('span', 'Versions', 'graph-version-label'));
   for (const version of versions) {
-    const pick = button(`V${version.ordinal}${module.active_version_id === version.id ? ' · Active' : ''}`, run(async () => {
-      if (tab.version === version.id) return;
-      const { latex } = await checked(api.graph.version(doc.path, module.id, version.id));
-      const buffer = normalized(latex);
-      Object.assign(tab, { version: version.id, latex, buffer, baseline: buffer });
-      showEditingState(tab);
-    }), tab.draft);
-    pick.setAttribute('aria-pressed', String(version.id === tab.version));
+    const selected = version.id === tab.version;
+    const label = versionLabel(version);
+    const pick = button(`${label}${module.active_version_id === version.id ? ' · Active' : ''}`, selected
+      ? () => editNameInline(pick, label, 'Version', name => renameGraphItem(tab, module, version, name))
+      : run(async () => { if (await allowLeaving([tab])) await selectVersion(tab, version.id); }));
+    pick.title = selected ? 'Click to rename this version' : 'Select this version';
+    pick.setAttribute('aria-pressed', String(selected));
     row.append(pick);
   }
   const actions = el('div', undefined, 'graph-actions');
-  const message = el('p', undefined, 'graph-note');
-  if (tab.draft) {
-    actions.append(button('Review & save', run(async () => {
-      if (!dirty(tab)) { status('Make a change before saving a new version.'); return; }
-      await saveModule(tab);
-    })), button('Discard draft', run(async () => {
-      if (dirty(tab) && !await review('Discard module draft?', el('p', 'The saved version will not change.'), 'Discard draft')) return;
-      tab.buffer = tab.baseline;
-      tab.draft = false;
-      showEditingState(tab);
-    })));
-    const mixed = new Set(tab.latex.match(/\r\n|\r|\n/g) ?? []).size > 1;
-    message.textContent = 'Saving creates an inactive version. The current manuscript will not change.' +
-      (mixed ? ' Mixed line endings will use LF in the new version.' : '');
-  } else {
-    const first = state.modules.find(item => item.parent_id === module.id && item.position === 0);
-    if (first) actions.append(button('Merge with First Child', run(() => mergeFirst(doc, module, first, tab.version))));
-    actions.append(button('Edit as new version', () => {
-      if (switching) return;
-      tab.draft = true;
-      showEditingState(tab);
-      source.focus();
-    }));
-    if (tab.version !== module.active_version_id) actions.append(button(`Activate V${viewed.ordinal}`, run(async () => {
-      const { state: next } = await checked(api.graph.activate(doc.path, module.id, tab.version));
-      await setGraphState(doc, next, true);
-      showEditingState(tab);
-      status(`Activated V${viewed.ordinal}.`);
-    })));
-    message.textContent = 'This block contributes its active source, followed by its children in order.';
-  }
+  actions.append(button('Add New Version', run(() => addVersion(tab))),
+    button('Delete', run(() => deleteVersion(tab, module, viewed, versions))));
+  if (tab.version !== module.active_version_id) actions.append(button(`Activate ${versionLabel(viewed)}`, run(async () => {
+    if (dirty(tab)) throw new Error('Save this version before activating it.');
+    const { state: next } = await graphWrite(doc, 'activate', module.id, tab.version);
+    setGraphState(doc, next);
+    showEditingState(tab);
+    status(`Activated ${versionLabel(viewed)}.`);
+  })));
+  const message = el('p', 'Click the module name or the selected version to rename it. Only the saved active version contributes to the manuscript.', 'graph-note');
   area.append(el('div', moduleTrail(tab), 'graph-note graph-breadcrumb'), row, actions, message);
 }
 
@@ -559,6 +683,10 @@ async function saveTab(tab, copy = false) {
     return saveModule(tab);
   }
   if (tab?.kind !== 'tex') return false;
+  if (graphDocs.get(tab.path)?.state?.managed) {
+    status('Edit the modules to update this manuscript.');
+    return false;
+  }
   if (tab.path && !copy) {
     if (dirty(tab)) {
       const result = await checked(api.save(tab.path, tab.buffer, tab.revision));
@@ -659,7 +787,6 @@ function renameItem(target = active) {
     }
     for (const tab of tabs.filter(item => item.graphSource)) {
       if (tab.kind === 'pdf') tab.name = `${tab.graphSource.name} · Graph PDF`;
-      if (tab.kind === 'assembly') tab.name = `${tab.graphSource.name} · Assembled`;
       if (tab !== active) continue;
       if (tab.kind === 'pdf') {
         get('pdf-title').textContent = tab.name;
@@ -829,7 +956,7 @@ async function compileGraph(doc) {
   if (busy) return;
   tab.error = undefined;
   sourceState();
-  status('Compiling manuscript from saved active versions…');
+  status('Compiling from the synced .tex file…');
   try {
     const { pdf } = await checked(api.graph.preview(doc.path));
     await showGraphPreview(doc, pdf);
@@ -838,18 +965,11 @@ async function compileGraph(doc) {
     if (!sourceTab(tab)) throw error;
     tab.error = error.message;
     if (active === tab) sourceState();
-    status('Manuscript compilation failed. Existing files are unchanged.');
+    if (error.message.startsWith('Sync pending')) {
+      await graph.refresh(true);
+      status(error.message);
+    } else status('Manuscript compilation failed. Existing files are unchanged.');
   }
-}
-
-async function exportGraph() {
-  const doc = active?.graphSource;
-  if (!doc) return;
-  const { path } = await checked(api.graph.export(doc.path));
-  if (!path) return;
-  for (let parent = parentOf(path); parent; parent = parentOf(parent)) expanded.add(parent);
-  await refreshTree();
-  status(`Exported ${path} from saved active versions.`);
 }
 
 async function compileDocument() {
@@ -895,18 +1015,21 @@ const commands = {
   'new-file': () => newEntry(false),
   'new-folder': () => newEntry(true),
   save: () => void transact(() => saveTab(active)),
-  'save-as': () => void transact(() => active?.kind === 'assembly' ? exportGraph() : saveTab(active, true)),
-  'export-graph': () => void transact(exportGraph),
+  'save-as': () => void transact(() => saveTab(active, true)),
   'split-line': () => void transact(splitAtCaret),
-  'view-manuscript': () => void transact(() => { const doc = currentGraph(); if (doc) return openAssembly(doc); }),
+  'view-manuscript': () => void transact(() => { const doc = currentGraph(); if (doc) return openManuscript(doc); }),
   rename: () => renameItem(),
   reveal: () => revealItem(),
   'close-tab': () => closeTab(),
   close: () => exit('close'),
   quit: () => exit('quit'),
-  compile: () => active?.graphSource ? void transact(() => compileGraph(active.graphSource)) : void compileDocument(),
+  compile: () => {
+    const doc = currentGraph();
+    if (active?.graphSource || doc?.state?.managed) void transact(() => compileGraph(doc));
+    else void compileDocument();
+  },
 };
-for (const id of ['open-folder', 'save', 'compile', 'export-graph', 'split-line', 'view-manuscript']) get(id).addEventListener('click', commands[id]);
+for (const id of ['open-folder', 'save', 'compile', 'split-line', 'view-manuscript']) get(id).addEventListener('click', commands[id]);
 get('toggle-graph').addEventListener('click', event => {
   const visible = get('graph-panel').hidden;
   show('graph-panel', visible);

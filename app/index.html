@@ -13,8 +13,7 @@
       <button id="toggle-graph" aria-controls="graph-panel" aria-expanded="true">Graph</button>
       <button id="save" title="Save (⌘S)">Save</button>
       <button id="split-line" hidden>Split Before This Line</button>
-      <button id="view-manuscript" hidden>View Assembled Manuscript</button>
-      <button id="export-graph" hidden>Export .tex</button>
+      <button id="view-manuscript" hidden>View Manuscript</button>
       <button id="compile" class="primary" title="Compile PDF (⌘↵)"><span id="compile-label">Compile PDF</span> <small>⌘↵</small></button>
     </div>
   </header>
@@ -36,10 +35,11 @@
       <section id="source-panel" role="tabpanel" aria-label="LaTeX editor">
         <div class="pane-heading source-heading">
           <label id="source-name" for="source">main.tex</label>
+          <div id="module-name-editor" hidden></div>
           <div class="pane-actions"><span id="source-state"></span><button id="source-zoom" aria-label="Reset LaTeX zoom" title="Reset LaTeX zoom (Control-scroll to zoom)">100%</button></div>
         </div>
         <div id="graph-editor-controls" class="graph-editor-controls" hidden></div>
-        <textarea id="source" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
+        <textarea id="source" aria-labelledby="source-name" spellcheck="false" autocapitalize="off" wrap="off"></textarea>
         <details id="errors" hidden><summary>Compiler output</summary><pre id="log"></pre></details>
       </section>
       <section id="pdf-panel" role="tabpanel" aria-label="PDF viewer" hidden>

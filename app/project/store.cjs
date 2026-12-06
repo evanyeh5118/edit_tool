@@ -1,7 +1,7 @@
 'use strict';
 
 const { DatabaseSync } = require('node:sqlite');
-const { randomUUID } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { closeSync, openSync, readFileSync } = require('node:fs');
 const path = require('node:path');
 const { splitBeforeLine } = require('./manual-structure.cjs');
@@ -25,6 +25,12 @@ function checkSource(source) {
   }
 }
 
+function graphName(value) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!name || name.length > 255 || /[\u0000-\u001f\u007f]/.test(name)) throw new Error('Enter a name between 1 and 255 characters.');
+  return name;
+}
+
 class GraphStore {
   constructor(filename) {
     if (filename !== ':memory:') closeSync(openSync(filename, 'a', 0o600));
@@ -33,13 +39,27 @@ class GraphStore {
       this.db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 1500;');
       this.transaction(() => {
         const { user_version: version } = this.get('PRAGMA user_version');
-        if (version < 0 || version > 3) throw new Error('This manuscript database requires another version of LaTeX Desk.');
+        if (version < 0 || version > 6) throw new Error('This manuscript database requires another version of LaTeX Desk.');
         if (version === 0) this.db.exec(readFileSync(path.join(__dirname, 'schema.sql'), 'utf8'));
         if (version < 2) this.db.exec(readFileSync(path.join(__dirname, 'migrate-2.sql'), 'utf8'));
-        if (version < 3) {
-          this.db.exec(readFileSync(path.join(__dirname, 'migrate-3.sql'), 'utf8'));
-          this.migrateLegacyGraphs();
+        if (version < 3) this.db.exec(readFileSync(path.join(__dirname, 'migrate-3.sql'), 'utf8'));
+        if (version < 4) this.db.exec(readFileSync(path.join(__dirname, 'migrate-4.sql'), 'utf8'));
+        if (version < 3) this.migrateLegacyGraphs();
+        if (version < 5) {
+          this.db.exec(readFileSync(path.join(__dirname, 'migrate-5.sql'), 'utf8'));
+          // A v4 registration had just the root and one source version. Keep
+          // untouched registrations editable; otherwise preserve the graph and
+          // let the window reconcile its first sync against the original hash.
+          for (const project of this.all('SELECT id, source_revision FROM manuscripts')) {
+            const { nodes, versions } = this.get(`SELECT count(DISTINCT m.id) AS nodes, count(*) AS versions
+              FROM modules m JOIN versions v ON v.module_id = m.id WHERE m.manuscript_id = ?`, project.id);
+            if (nodes !== 2 || versions !== 2 ||
+                createHash('sha256').update(this.assemble(project, undefined, Infinity)).digest('hex') !== project.source_revision) {
+              this.markManaged(project);
+            }
+          }
         }
+        if (version < 6) this.db.exec(readFileSync(path.join(__dirname, 'migrate-6.sql'), 'utf8'));
       });
     } catch (error) { this.close(); throw error; }
   }
@@ -59,7 +79,7 @@ class GraphStore {
   }
 
   find(workspace, file) {
-    return this.get('SELECT id, source_revision FROM manuscripts WHERE workspace = ? AND file = ?', workspace, file);
+    return this.get('SELECT id, source_revision, synced_revision, managed FROM manuscripts WHERE workspace = ? AND file = ?', workspace, file);
   }
 
   requireProject(workspace, file) {
@@ -95,7 +115,7 @@ class GraphStore {
   importSnapshot(workspace, file, { source, revision }) {
     checkSource(source);
     const project = randomUUID();
-    this.run('INSERT INTO manuscripts VALUES (?, ?, ?, ?)', project, workspace, file, revision);
+    this.run('INSERT INTO manuscripts (id, workspace, file, source_revision, synced_revision) VALUES (?, ?, ?, ?, ?)', project, workspace, file, revision, revision);
     const root = this.insertModule(project, null, 0, 'Manuscript', '');
     this.insertModule(project, root, 0, path.posix.basename(file, path.posix.extname(file)), source);
     return this.requireProject(workspace, file);
@@ -113,9 +133,9 @@ class GraphStore {
     const rootId = this.root(project).id;
     const modules = this.all(`SELECT id, parent_id, position, title, active_version_id
                               FROM modules WHERE manuscript_id = ? AND parent_id IS NOT NULL AND retired_by IS NULL ORDER BY parent_id, position`, project.id);
-    const versions = this.all(`SELECT v.id, v.module_id, v.ordinal, v.parent_version_id FROM versions v
+    const versions = this.all(`SELECT v.id, v.module_id, v.ordinal, v.label, v.parent_version_id FROM versions v
                                JOIN modules m ON m.id = v.module_id WHERE m.manuscript_id = ? AND m.parent_id IS NOT NULL
-                               AND m.retired_by IS NULL AND v.fragment_epoch = m.fragment_epoch ORDER BY v.ordinal`, project.id);
+                               AND m.retired_by IS NULL AND v.fragment_epoch = m.fragment_epoch AND v.removed = 0 ORDER BY v.ordinal`, project.id);
     const edges = [];
     for (let i = 1; i < modules.length; i++) {
       const before = modules[i - 1], after = modules[i];
@@ -125,7 +145,25 @@ class GraphStore {
     const undo = this.get('SELECT blocked, undo_state FROM structure_undo WHERE manuscript_id = ?', project.id);
     const inverse = undo && JSON.parse(undo.undo_state);
     const structureUndo = undo ? { blocked: !!undo.blocked, affected: [inverse.parent, ...inverse.created] } : null;
-    return { rootId, modules, versions, edges, structureUndo, stale: project.source_revision !== diskRevision };
+    return { rootId, modules, versions, edges, structureUndo, managed: !!project.managed,
+      stale: (project.synced_revision ?? project.source_revision) !== diskRevision };
+  }
+
+  markManaged(project) {
+    this.run('UPDATE manuscripts SET managed = 1 WHERE id = ? AND managed = 0', project.id);
+  }
+
+  recordSync(project, revision) {
+    this.run('UPDATE manuscripts SET synced_revision = ? WHERE id = ?', revision, project.id);
+  }
+
+  rebasePlain(project, source, revision) {
+    this.transaction(() => {
+      if (this.get('SELECT managed FROM manuscripts WHERE id = ?', project.id).managed) throw new Error('Edit the modules to update this manuscript.');
+      const [module] = this.children(this.root(project).id);
+      this.run('UPDATE versions SET latex = ? WHERE id = ?', source, module.active_version_id);
+      this.run('UPDATE manuscripts SET source_revision = ?, synced_revision = ? WHERE id = ?', revision, revision, project.id);
+    });
   }
 
   module(project, module) {
@@ -136,7 +174,7 @@ class GraphStore {
 
   version(project, module, version) {
     const row = this.module(project, module);
-    const found = this.get('SELECT * FROM versions WHERE module_id = ? AND id = ? AND fragment_epoch = ?', row.id, id(version), row.fragment_epoch);
+    const found = this.get('SELECT * FROM versions WHERE module_id = ? AND id = ? AND fragment_epoch = ? AND removed = 0', row.id, id(version), row.fragment_epoch);
     if (!found) throw new Error('That version is not available for the current module boundaries.');
     return found;
   }
@@ -190,16 +228,70 @@ class GraphStore {
     }
   }
 
+  renameModule(project, module, name) {
+    this.transaction(() => {
+      const row = this.visibleModule(project, module);
+      this.run('UPDATE modules SET title = ? WHERE id = ?', graphName(name), row.id);
+    });
+  }
+
+  renameVersion(project, module, version, name) {
+    this.transaction(() => {
+      this.visibleModule(project, module);
+      const row = this.version(project, module, version);
+      this.run('UPDATE versions SET label = ? WHERE id = ?', graphName(name), row.id);
+    });
+  }
+
   modify(project, module, version, latex) {
     checkSource(latex);
     return this.transaction(() => {
       const row = this.visibleModule(project, module);
       const base = this.version(project, module, version);
-      if (base.latex === latex) throw new Error('Change the LaTeX before saving a new version.');
       this.checkCapacity(project, 0, 1, Buffer.byteLength(latex));
       const next = this.appendVersion(row, base.id, latex);
       this.blockUndo(project);
       return next;
+    });
+  }
+
+  saveVersion(project, module, version, previous, latex) {
+    checkSource(latex);
+    this.transaction(() => {
+      this.visibleModule(project, module);
+      const base = this.version(project, module, version);
+      if (base.latex !== previous) throw new Error('This version changed elsewhere. Your edits have not been saved.');
+      if (base.latex === latex) return;
+      this.checkCapacity(project, 0, 0, Buffer.byteLength(latex) - Buffer.byteLength(base.latex));
+      this.run('UPDATE versions SET latex = ? WHERE id = ?', latex, base.id);
+      this.blockUndo(project);
+    });
+  }
+
+  deleteVersion(project, module, version, deleteModule) {
+    if (typeof deleteModule !== 'boolean') throw new Error('Invalid delete request.');
+    return this.transaction(() => {
+      const row = this.visibleModule(project, module);
+      this.version(project, module, version);
+      const remaining = this.all(`SELECT id FROM versions WHERE module_id = ? AND fragment_epoch = ?
+        AND removed = 0 AND id <> ? ORDER BY ordinal DESC`, module, row.fragment_epoch, version);
+      if (deleteModule !== !remaining.length) throw new Error('The remaining versions changed. Refresh the graph and try again.');
+      if (remaining.length) {
+        const selected = row.active_version_id === version ? remaining[0].id : row.active_version_id;
+        this.run('UPDATE modules SET active_version_id = ? WHERE id = ?', selected, module);
+        this.run('UPDATE versions SET removed = 1 WHERE id = ?', version);
+        this.blockUndo(project);
+        return { version: selected };
+      }
+      // Delete only this module's contribution, not its children's text.
+      const children = this.children(module);
+      const siblings = this.children(row.parent_id).map(item => item.id);
+      for (const child of children) this.moveModule(child.id, row.parent_id);
+      this.retire(project, module, randomUUID());
+      const order = siblings.flatMap(item => item === module ? children.map(child => child.id) : item);
+      this.orderChildren(row.parent_id, order);
+      this.blockUndo(project);
+      return { opened: children[0]?.id ?? order[Math.min(siblings.indexOf(module), order.length - 1)] };
     });
   }
 
@@ -259,6 +351,7 @@ class GraphStore {
   }
 
   blockUndo(project) {
+    this.markManaged(project);
     this.run('UPDATE structure_undo SET blocked = 1 WHERE manuscript_id = ?', project.id);
   }
 
@@ -268,26 +361,54 @@ class GraphStore {
 
   recordStructure(project, action, inverse, before) {
     this.assertUnchanged(project, before);
+    this.markManaged(project);
     this.run(`INSERT INTO structure_undo (manuscript_id, action_id, undo_state) VALUES (?, ?, ?)
       ON CONFLICT(manuscript_id) DO UPDATE SET action_id = excluded.action_id, undo_state = excluded.undo_state, blocked = 0`,
     project.id, action, JSON.stringify(inverse));
   }
 
-  splitFile(workspace, file, disk, revision, line) {
+  splitFile(workspace, file, disk, revision, line, edited) {
     return this.transaction(() => {
       if (disk.revision !== revision) throw new Error('The saved file changed on disk. Reopen it before splitting.');
       const project = this.find(workspace, file) ?? this.importSnapshot(workspace, file, disk);
       const [first, ...others] = this.children(this.root(project).id);
-      if (!first || others.length || this.children(first.id).length || project.source_revision !== disk.revision ||
+      if (!first || others.length || this.children(first.id).length || (project.synced_revision ?? project.source_revision) !== disk.revision ||
           this.version(project, first.id, first.active_version_id).latex !== disk.source) {
         throw new Error('The graph no longer matches the original file. Open the relevant module to split it.');
+      }
+      if (edited !== undefined) {
+        checkSource(edited);
+        const endings = new Set(disk.source.match(/\r\n|\r|\n/g) ?? []);
+        const ending = endings.size === 1 ? [...endings][0] : '\n';
+        const bom = disk.source.startsWith('\ufeff') && !edited.startsWith('\ufeff') ? '\ufeff' : '';
+        const base = this.version(project, first.id, first.active_version_id);
+        this.updateFragment(project, base, disk.source, bom + edited.replace(/\r\n?|\n/g, ending));
       }
       return { project, opened: this.applySplit(project, first.id, first.active_version_id, line) };
     });
   }
 
-  split(project, module, version, line) {
-    return this.transaction(() => this.applySplit(project, module, version, line));
+  updateFragment(project, base, previous, latex) {
+    checkSource(latex);
+    if (base.latex !== previous) throw new Error('This version changed elsewhere. Reopen it before splitting.');
+    if (latex === previous) return;
+    this.checkCapacity(project, 0, 0, Buffer.byteLength(latex) - Buffer.byteLength(previous));
+    this.run('UPDATE versions SET latex = ? WHERE id = ?', latex, base.id);
+  }
+
+  split(project, module, version, line, approved) {
+    return this.transaction(() => {
+      if (approved !== undefined) {
+        const row = this.visibleModule(project, module);
+        const base = this.version(project, module, version);
+        this.updateFragment(project, base, approved.previous, approved.latex);
+        if (row.active_version_id !== version) {
+          if (approved.activate !== true) throw new Error('The active version changed. Refresh the graph and try again.');
+          this.run('UPDATE modules SET active_version_id = ? WHERE id = ?', version, module);
+        }
+      }
+      return this.applySplit(project, module, version, line);
+    });
   }
 
   applySplit(project, module, version, line) {
@@ -332,24 +453,50 @@ class GraphStore {
     });
   }
 
+  resetGraph(project) {
+    return this.transaction(() => {
+      const root = this.root(project);
+      const children = this.children(root.id);
+      if (children.length === 1 && !this.children(children[0].id).length) {
+        throw new Error('The graph already has one module under the manuscript root.');
+      }
+      const before = this.assemble(project);
+      checkSource(before);
+      this.checkCapacity(project, 1, 1, Buffer.byteLength(before));
+      const order = children.map(child => child.id), action = randomUUID();
+      for (const child of order) this.retire(project, child, action);
+      const title = children[0]?.title ?? 'Source';
+      const module = this.insertModule(project.id, root.id, 0, title, before);
+      this.recordStructure(project, action, { parent: root.id, order, created: [module], reset: true }, before);
+      return module;
+    });
+  }
+
   undoStructure(project) {
     return this.transaction(() => {
       const undo = this.get('SELECT action_id, undo_state, blocked FROM structure_undo WHERE manuscript_id = ?', project.id);
-      if (!undo) throw new Error('There is no manual structure change to undo.');
+      if (!undo) throw new Error('There is no structure change to undo.');
       if (undo.blocked) throw new Error('Cannot undo this structure change because the graph has newer saved edits.');
-      const { parent, order, created, retired, promoted, version, epoch } = JSON.parse(undo.undo_state);
+      const { parent, order, created, retired, promoted, version, epoch, reset } = JSON.parse(undo.undo_state);
       const before = this.assemble(project, undefined, Infinity), archive = randomUUID();
       for (const module of created) this.retire(project, module, archive);
-      if (retired) {
-        this.run('UPDATE modules SET position = ?, retired_by = NULL WHERE id = ? AND retired_by = ?', this.nextPosition(parent), retired, undo.action_id);
-        for (const module of promoted) this.moveModule(module, retired);
-        this.orderChildren(retired, promoted);
+      if (reset) {
+        for (const module of order) {
+          this.run('UPDATE modules SET position = ?, retired_by = NULL WHERE id = ? AND retired_by = ?', this.nextPosition(parent), module, undo.action_id);
+        }
+        this.run('UPDATE modules SET retired_by = NULL WHERE manuscript_id = ? AND retired_by = ?', project.id, undo.action_id);
+      } else {
+        if (retired) {
+          this.run('UPDATE modules SET position = ?, retired_by = NULL WHERE id = ? AND retired_by = ?', this.nextPosition(parent), retired, undo.action_id);
+          for (const module of promoted) this.moveModule(module, retired);
+          this.orderChildren(retired, promoted);
+        }
+        this.run('UPDATE modules SET active_version_id = ?, fragment_epoch = ? WHERE id = ?', version, epoch, parent);
       }
-      this.run('UPDATE modules SET active_version_id = ?, fragment_epoch = ? WHERE id = ?', version, epoch, parent);
       this.orderChildren(parent, order);
       this.assertUnchanged(project, before);
       this.run('DELETE FROM structure_undo WHERE manuscript_id = ?', project.id);
-      return parent;
+      return reset ? order[0] : parent;
     });
   }
 
